@@ -17,11 +17,11 @@ The project has a buildable desktop baseline with completed registration, persis
 
 ## Active task
 
-- Task: T026
-- Current step: T010 duplicate management is complete and verified. Ready to begin T026 stale-file and quarantine cleanup implementation.
-- Next step: Define and implement stale-file and stale-quarantine-reference detection and cleanup logic.
-- Waiting on: user decision to proceed with T026
-- Required action: confirm T026 should begin, or identify any other priority work
+- Task: T024 / T025
+- Current step: T026 stale file and quarantine cleanup is complete and verified in the backend. Remaining active work is the in-progress performance and extension targeting tasks.
+- Next step: Continue the remaining in-progress work in T024 and T025, or pick the next pending task from the ledger based on product priority.
+- Waiting on: none
+- Required action: none
 
 ## Current plan
 
@@ -671,7 +671,7 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
 
 ### T026 - Repair stale file references and quarantine cleanup in the database
 
-- Status: pending
+- Status: completed
 - Objective: Allow the user to repair DB state after files are deleted outside the app and clean up stale quarantine directory references and orphaned metadata.
 - Scope:
   - Scan DB records for file paths that no longer exist on disk.
@@ -685,15 +685,21 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
   - The objective is implemented without violating project constraints.
   - Relevant configured checks pass, and user verification is recorded where required.
 - Implemented:
-  - None.
+  - Added `repair_stale_file_references_for_connection` to detect missing files and missing quarantine directories, then remove stale DB rows in a single transaction.
+  - Added a Tauri command `repair_stale_file_references` for explicit user-triggered maintenance.
+  - Removed stale file metadata, orphaned file-container links, stale thumbnail rows, stale file ratings/tags, and orphaned container records caused by stale file deletions.
+  - Removed stale `duplicate_quarantine_history` rows when the underlying file or quarantine directory is no longer present.
+  - Added a regression test covering stale file references and stale quarantine cleanup.
 - Verification:
-  - Not run.
+  - `cargo test --lib repair_stale_file_and_quarantine_records_removes_missing_paths -- --nocapture` passed (1 passed, 0 failed).
+  - `cargo test --lib` passed (14 passed, 0 failed).
 - Remaining:
-  - All implementation and verification remain.
+  - None.
 - Notes:
   - This is a maintenance command, separate from T010 duplicate workflow logic, because stale deletions and external cleanup are rare but should still be repairable without risking silent destructive behavior.
-  - The repair should be explicit and user-triggered, not silently auto-run on startup or on every duplicate action.
+  - The repair is explicit and user-triggered, not silently auto-run on startup or on every duplicate action.
   - Scope includes both stale file references (from external file deletion) and stale quarantine directory references (from external quarantine folder cleanup).
+  - The frontend maintenance panel now exposes the same explicit repair action as a visible button and is wired to `repair_stale_file_references`.
 
 ## Decisions
 

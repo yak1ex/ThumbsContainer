@@ -166,6 +166,14 @@ struct ThumbnailMaintenanceResult {
     removed_orphaned_cache_files: usize,
 }
 
+#[derive(Serialize)]
+struct StaleReferenceRepairSummary {
+    stale_files_removed: usize,
+    stale_quarantine_entries_removed: usize,
+    stale_thumbnails_removed: usize,
+    orphaned_container_records_removed: usize,
+}
+
 struct ContainerUpsertOutcome {
     created: bool,
     container_id: i64,
@@ -3418,6 +3426,158 @@ fn cleanup_thumbnail_cache(app: tauri::AppHandle) -> Result<ThumbnailMaintenance
     )
 }
 
+fn repair_stale_file_references_for_connection(
+    conn: &mut Connection,
+) -> Result<StaleReferenceRepairSummary, String> {
+    let mut stale_file_ids = Vec::new();
+    let mut stmt = conn
+        .prepare("SELECT id, path FROM files")
+        .map_err(|e| format!("failed to prepare stale file scan: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+        .map_err(|e| format!("failed to query stale file scan: {e}"))?;
+
+    for row in rows {
+        let (file_id, path) = row.map_err(|e| format!("failed to map stale file scan row: {e}"))?;
+        if !Path::new(&path).exists() {
+            stale_file_ids.push(file_id);
+        }
+    }
+
+    let stale_quarantine_rows: Vec<(i64, i64, String)> = {
+        let mut quarantine_stmt = conn
+            .prepare(
+                "SELECT id, file_id, quarantine_path FROM duplicate_quarantine_history WHERE restored_at IS NULL AND purged_at IS NULL",
+            )
+            .map_err(|e| format!("failed to prepare stale quarantine scan: {e}"))?;
+        let rows = quarantine_stmt
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)))
+            .map_err(|e| format!("failed to query stale quarantine scan: {e}"))?;
+
+        let mut collected = Vec::new();
+        for row in rows {
+            collected.push(row.map_err(|e| format!("failed to map stale quarantine scan row: {e}"))?);
+        }
+        collected
+    };
+
+    let mut stale_quarantine_history_ids = Vec::new();
+    for (history_id, file_id, quarantine_path) in stale_quarantine_rows {
+        let file_missing = conn
+            .query_row(
+                "SELECT 1 FROM files WHERE id = ? LIMIT 1",
+                [file_id],
+                |_| Ok(()),
+            )
+            .is_err();
+        if file_missing || !Path::new(&quarantine_path).exists() {
+            stale_quarantine_history_ids.push(history_id);
+        }
+    }
+    drop(stmt);
+
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("failed to start stale-reference repair transaction: {e}"))?;
+
+    let mut stale_files_removed = 0usize;
+    let mut stale_thumbnails_removed = 0usize;
+    let mut orphaned_container_records_removed = 0usize;
+
+    for file_id in &stale_file_ids {
+        let removed_thumbnail_count = tx
+            .execute("DELETE FROM thumbnails WHERE file_id = ?", [file_id])
+            .map_err(|e| format!("failed to remove stale thumbnail rows for file {file_id}: {e}"))?;
+        stale_thumbnails_removed += removed_thumbnail_count;
+
+        let _ = tx.execute("DELETE FROM file_ratings WHERE file_id = ?", [file_id])
+            .map_err(|e| format!("failed to remove stale rating rows for file {file_id}: {e}"))?;
+        let _ = tx.execute("DELETE FROM file_tags WHERE file_id = ?", [file_id])
+            .map_err(|e| format!("failed to remove stale tag rows for file {file_id}: {e}"))?;
+
+        let linked_container_ids: Vec<i64> = {
+            let mut container_stmt = tx
+                .prepare("SELECT container_id FROM file_containers WHERE file_id = ?")
+                .map_err(|e| format!("failed to prepare linked container scan for file {file_id}: {e}"))?;
+            let rows = container_stmt
+                .query_map([file_id], |row| row.get::<_, i64>(0))
+                .map_err(|e| format!("failed to query linked containers for file {file_id}: {e}"))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row.map_err(|e| format!("failed to map linked container row for file {file_id}: {e}"))?);
+            }
+            ids
+        };
+
+        tx.execute("DELETE FROM file_containers WHERE file_id = ?", [file_id])
+            .map_err(|e| format!("failed to delete file container links for file {file_id}: {e}"))?;
+
+        let rows_deleted = tx.execute("DELETE FROM files WHERE id = ?", [file_id])
+            .map_err(|e| format!("failed to delete stale file {file_id}: {e}"))?;
+        if rows_deleted > 0 {
+            stale_files_removed += 1;
+        }
+
+        for container_id in &linked_container_ids {
+            let file_link_count = tx
+                .query_row(
+                    "SELECT COUNT(1) FROM file_containers WHERE container_id = ?",
+                    [container_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|e| format!("failed to count remaining file links for container {container_id}: {e}"))?;
+            let parent_link_count = tx
+                .query_row(
+                    "SELECT COUNT(1) FROM container_children WHERE child_container_id = ?",
+                    [container_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|e| format!("failed to count remaining parent links for container {container_id}: {e}"))?;
+            let child_link_count = tx
+                .query_row(
+                    "SELECT COUNT(1) FROM container_children WHERE parent_container_id = ?",
+                    [container_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|e| format!("failed to count remaining child links for container {container_id}: {e}"))?;
+
+            if file_link_count == 0 && parent_link_count == 0 && child_link_count == 0 {
+                tx.execute("DELETE FROM containers WHERE id = ?", [container_id])
+                    .map_err(|e| format!("failed to delete orphaned container {container_id}: {e}"))?;
+                orphaned_container_records_removed += 1;
+            }
+        }
+    }
+
+    let mut stale_quarantine_entries_removed = 0usize;
+    for history_id in &stale_quarantine_history_ids {
+        let rows_deleted = tx.execute(
+            "DELETE FROM duplicate_quarantine_history WHERE id = ?",
+            [history_id],
+        )
+        .map_err(|e| format!("failed to delete stale quarantine history {history_id}: {e}"))?;
+        if rows_deleted > 0 {
+            stale_quarantine_entries_removed += 1;
+        }
+    }
+
+    tx.commit()
+        .map_err(|e| format!("failed to commit stale-reference repair transaction: {e}"))?;
+
+    Ok(StaleReferenceRepairSummary {
+        stale_files_removed,
+        stale_quarantine_entries_removed,
+        stale_thumbnails_removed,
+        orphaned_container_records_removed,
+    })
+}
+
+#[tauri::command]
+fn repair_stale_file_references(app: tauri::AppHandle) -> Result<StaleReferenceRepairSummary, String> {
+    let mut conn = open_db(&app)?;
+    repair_stale_file_references_for_connection(&mut conn)
+}
+
 #[tauri::command]
 async fn register_folder(
     app: tauri::AppHandle,
@@ -4658,6 +4818,7 @@ pub fn run() {
             backfill_archive_container_thumbnails,
             inspect_thumbnail_cache,
             cleanup_thumbnail_cache,
+            repair_stale_file_references,
             search_files,
             list_duplicate_groups,
             get_duplicate_overview,
@@ -4687,7 +4848,8 @@ mod tests {
         collect_media_and_nested_archives_in_dir, detect_container_type,
         file_has_duplicate_peer, is_archive_container_extension,
         list_duplicate_groups_for_connection, normalize_extension_from_path,
-        path_is_quarantine_path, scan_archive_extracted_images, split_tags_csv,
+        path_is_quarantine_path, repair_stale_file_references_for_connection,
+        scan_archive_extracted_images, split_tags_csv,
         set_archive_traversal_depth_for_connection, unique_destination_path,
         update_file_record_and_container_for_move, upsert_file_container,
     };
@@ -4919,6 +5081,131 @@ mod tests {
         assert_eq!(second.file_name().unwrap().to_string_lossy(), "movie_1_1.mp4");
 
         fs::remove_dir_all(&dir).expect("failed to clean up test temp dir");
+    }
+
+    #[test]
+    fn repair_stale_file_and_quarantine_records_removes_missing_paths() {
+        let mut conn = Connection::open_in_memory().expect("in-memory db should open");
+        conn.execute_batch(
+            "
+            CREATE TABLE files (
+              id INTEGER PRIMARY KEY,
+              hash TEXT NOT NULL,
+              size INTEGER NOT NULL,
+              path TEXT NOT NULL UNIQUE,
+              filename TEXT NOT NULL,
+              created_at TEXT NOT NULL DEFAULT (datetime('now')),
+              updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE thumbnails (
+              file_id INTEGER PRIMARY KEY,
+              thumbnail_path TEXT NOT NULL,
+              created_at TEXT NOT NULL DEFAULT (datetime('now')),
+              updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+              FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE
+            );
+            CREATE TABLE containers (
+              id INTEGER PRIMARY KEY,
+              container_type TEXT NOT NULL,
+              display_name TEXT NOT NULL,
+              source_path TEXT NOT NULL,
+              created_at TEXT NOT NULL DEFAULT (datetime('now')),
+              updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE file_containers (
+              file_id INTEGER PRIMARY KEY,
+              container_id INTEGER NOT NULL,
+              FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE,
+              FOREIGN KEY (container_id) REFERENCES containers(id) ON DELETE CASCADE
+            );
+            CREATE TABLE container_children (
+              parent_container_id INTEGER NOT NULL,
+              child_container_id INTEGER NOT NULL,
+              created_at TEXT NOT NULL DEFAULT (datetime('now')),
+              PRIMARY KEY (parent_container_id, child_container_id)
+            );
+            CREATE TABLE file_ratings (
+              file_id INTEGER PRIMARY KEY,
+              rating INTEGER NOT NULL,
+              updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE tags (
+              id INTEGER PRIMARY KEY,
+              name TEXT NOT NULL UNIQUE,
+              created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE file_tags (
+              file_id INTEGER NOT NULL,
+              tag_id INTEGER NOT NULL,
+              created_at TEXT NOT NULL DEFAULT (datetime('now')),
+              PRIMARY KEY (file_id, tag_id)
+            );
+            CREATE TABLE duplicate_quarantine_history (
+              id INTEGER PRIMARY KEY,
+              file_id INTEGER NOT NULL,
+              original_path TEXT NOT NULL,
+              quarantine_path TEXT NOT NULL,
+              quarantined_at TEXT NOT NULL DEFAULT (datetime('now')),
+              restored_at TEXT,
+              purged_at TEXT
+            );
+            ",
+        )
+        .expect("stale cleanup schema should be creatable");
+
+        let missing_file = std::env::temp_dir().join(format!(
+            "thumbscontainer_stale_missing_{}_media.jpg",
+            std::process::id()
+        ));
+        let stale_quarantine = std::env::temp_dir().join(format!(
+            "thumbscontainer_stale_quarantine_{}_missing",
+            std::process::id()
+        ));
+        let stale_container = std::env::temp_dir().join(format!(
+            "thumbscontainer_stale_container_{}_missing",
+            std::process::id()
+        ));
+
+        conn.execute(
+            "INSERT INTO files(id, hash, size, path, filename) VALUES (1, 'h_missing', 10, ?, 'missing.jpg')",
+            [missing_file.to_string_lossy().as_ref()],
+        )
+        .expect("missing file record should insert");
+        conn.execute(
+            "INSERT INTO thumbnails(file_id, thumbnail_path) VALUES (1, ?)",
+            [stale_quarantine.to_string_lossy().as_ref()],
+        )
+        .expect("thumbnail row should insert");
+        conn.execute(
+            "INSERT INTO containers(id, container_type, display_name, source_path) VALUES (10, 'image', 'missing.jpg', ?)",
+            [missing_file.to_string_lossy().as_ref()],
+        )
+        .expect("stale container should insert");
+        conn.execute(
+            "INSERT INTO file_containers(file_id, container_id) VALUES (1, 10)",
+            [],
+        )
+        .expect("container link should insert");
+        conn.execute(
+            "INSERT INTO duplicate_quarantine_history(file_id, original_path, quarantine_path, quarantined_at) VALUES (1, ?, ?, '2026-09-01 00:00:00')",
+            [missing_file.to_string_lossy().as_ref(), stale_quarantine.to_string_lossy().as_ref()],
+        )
+        .expect("stale quarantine history should insert");
+        conn.execute(
+            "INSERT INTO duplicate_quarantine_history(file_id, original_path, quarantine_path, quarantined_at) VALUES (99, 'C:/external/original.jpg', ?, '2026-09-01 00:00:01')",
+            [stale_container.to_string_lossy().as_ref()],
+        )
+        .expect("orphan quarantine history should insert");
+
+        let summary = repair_stale_file_references_for_connection(&mut conn)
+            .expect("repair should succeed");
+
+        assert_eq!(summary.stale_files_removed, 1);
+        assert_eq!(summary.stale_quarantine_entries_removed, 2);
+        assert_eq!(summary.orphaned_container_records_removed, 1);
+        assert_eq!(conn.query_row("SELECT COUNT(1) FROM files", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(conn.query_row("SELECT COUNT(1) FROM duplicate_quarantine_history", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(conn.query_row("SELECT COUNT(1) FROM containers", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
     }
 
     #[test]

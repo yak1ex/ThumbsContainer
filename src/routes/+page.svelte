@@ -152,6 +152,13 @@
     removed_orphaned_cache_files: number;
   };
 
+  type StaleReferenceRepairSummary = {
+    stale_files_removed: number;
+    stale_quarantine_entries_removed: number;
+    stale_thumbnails_removed: number;
+    orphaned_container_records_removed: number;
+  };
+
   type RegisterProgress = {
     folder_path: string;
     total_files: number;
@@ -181,6 +188,7 @@
   let backfillingThumbs = $state<Record<number, boolean>>({});
   let maintenanceBusy = $state(false);
   let lastMaintenance = $state<ThumbnailMaintenanceResult | null>(null);
+  let lastStaleRepair = $state<StaleReferenceRepairSummary | null>(null);
   let searchResults = $state<FileRecord[]>([]);
   let searchContainerResults = $state<ContainerRecord[]>([]);
   let duplicateGroups = $state<DuplicateGroupRecord[]>([]);
@@ -682,6 +690,10 @@
     return `${modeLabel} finished. Referenced ${result.referenced_thumbnail_files} file(s), missing file records ${result.missing_file_thumbnail_records}, missing container records ${result.missing_container_thumbnail_records}, orphaned cache files ${result.orphaned_cache_files}. Removed file records ${result.removed_file_thumbnail_records}, removed container records ${result.removed_container_thumbnail_records}, removed orphan files ${result.removed_orphaned_cache_files}.`;
   }
 
+  function describeStaleRepairResult(result: StaleReferenceRepairSummary): string {
+    return `Stale repair finished. Removed ${result.stale_files_removed} stale file record(s), ${result.stale_quarantine_entries_removed} stale quarantine entry/entries, ${result.stale_thumbnails_removed} stale thumbnail row(s), and ${result.orphaned_container_records_removed} orphaned container record(s).`;
+  }
+
   async function inspectThumbnailCache() {
     if (maintenanceBusy) {
       return;
@@ -717,6 +729,27 @@
       await loadRecentContainers();
     } catch (error) {
       statusMessage = `Thumbnail cache cleanup failed: ${String(error)}`;
+    } finally {
+      maintenanceBusy = false;
+    }
+  }
+
+  async function repairStaleReferences() {
+    if (maintenanceBusy) {
+      return;
+    }
+
+    maintenanceBusy = true;
+    statusMessage = "Repairing stale file references...";
+
+    try {
+      const result = await invoke<StaleReferenceRepairSummary>("repair_stale_file_references");
+      lastStaleRepair = result;
+      statusMessage = describeStaleRepairResult(result);
+      await loadRecentFiles();
+      await loadRecentContainers();
+    } catch (error) {
+      statusMessage = `Stale reference repair failed: ${String(error)}`;
     } finally {
       maintenanceBusy = false;
     }
@@ -1770,6 +1803,9 @@
         <button type="button" class="secondary" onclick={cleanupThumbnailCache} disabled={loading || maintenanceBusy}>
           {maintenanceBusy ? "Working..." : "Cleanup thumbnails"}
         </button>
+        <button type="button" class="secondary" onclick={repairStaleReferences} disabled={loading || maintenanceBusy}>
+          {maintenanceBusy ? "Working..." : "Repair stale references"}
+        </button>
       </div>
     </form>
 
@@ -1836,6 +1872,15 @@
         <p>Removed container records: <strong>{lastMaintenance.removed_container_thumbnail_records}</strong></p>
         <p>Removed orphan files: <strong>{lastMaintenance.removed_orphaned_cache_files}</strong></p>
         <p>Mode: <strong>{lastMaintenance.dry_run ? "Inspect" : "Cleanup"}</strong></p>
+      </div>
+    {/if}
+
+    {#if lastStaleRepair}
+      <div class="result-grid">
+        <p>Stale files removed: <strong>{lastStaleRepair.stale_files_removed}</strong></p>
+        <p>Stale quarantine entries: <strong>{lastStaleRepair.stale_quarantine_entries_removed}</strong></p>
+        <p>Stale thumbnails removed: <strong>{lastStaleRepair.stale_thumbnails_removed}</strong></p>
+        <p>Orphan containers removed: <strong>{lastStaleRepair.orphaned_container_records_removed}</strong></p>
       </div>
     {/if}
   </section>
