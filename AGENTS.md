@@ -2,6 +2,8 @@
 
 Operating instructions for coding agents working in ThumbsContainer. Read this file and TASKS.md before changing the repository.
 
+This repository follows the operating model reflected in yak1ex/agentic-coding-templates and keeps the template provenance record in `.agentic-template.yml`.
+
 ## 1. Non-negotiable rules
 
 1. Do not fabricate repository structure, Tauri APIs, database behavior, file-format support, command results, or verification claims.
@@ -119,13 +121,26 @@ For every meaningful implementation step:
 - Lint: N/A
 - Format check: N/A
 
-## 11. Project learnings
+## 11. Stack-specific instructions
+
+- Treat the application as two cooperating systems: the Rust/Tauri backend and the Svelte/TypeScript frontend. Inspect both sides of a command, event, data type, or permission change.
+- Use the Node.js version selected through repository files and the local toolchain; infer the frontend package manager from the existing lockfile.
+- Use Cargo and the Rust toolchain declared by the repository.
+- Do not add or upgrade npm packages, Rust crates, Tauri plugins, capabilities, or permissions without prior approval.
+- Keep Tauri command names, argument casing, serialization formats, events, and frontend call sites synchronized.
+- Review Tauri capability and permission files when changing filesystem, shell, dialog, process, or plugin access. Grant the narrowest required scope.
+- Keep blocking file, archive, hash, preview, and media-processing work off the interactive UI path and avoid blocking async runtime threads.
+- Validate path and external-tool behavior against the Windows desktop target; do not claim support for untested platforms.
+- Use repository scripts for frontend checks and Tauri builds. Run relevant Rust checks in the Tauri crate when they are not already covered by the frontend workflow.
+- Packaging success does not verify UI behavior, external tools, file operations, installer behavior, or hardware-dependent workflows. Record those as awaiting user verification when necessary.
+
+## 12. Project learnings
 
 Maintain short, concrete rules learned from corrections or repository-specific failures. Tighten an existing rule instead of duplicating it. Remove obsolete rules.
 
 - None yet.
 
-## 12. User handoff and action requests
+## 13. User handoff and action requests
 
 Make the required next action explicit whenever work is not fully complete.
 
@@ -139,10 +154,13 @@ Use exactly one of these outcomes:
 
 Do not present an explanation, possible future step, or rhetorical question in a way that could be mistaken for a request. When requesting user action, end the response with a clearly labelled User action required section. Distinguish the agent next action from the user next action.
 
-## 13. Final response checklist
+## 14. Final response checklist
 
-- List changed files.
-- Report frontend and backend checks actually run.
-- State task and decision changes in TASKS.md.
-- Identify behavior awaiting Windows, UI, external-tool, data-set, performance, or user verification.
-- Mention database migration, cache consistency, and destructive-operation risks when applicable.
+- Review the changed-file list.
+- Run and report relevant verification.
+- Confirm TASKS.md matches the implementation state.
+- Distinguish verified behavior from unverified claims.
+- Mention blockers, risks, manual verification, and approved-but-unfinished follow-up explicitly.
+- State whether user action is required.
+- If user action is required, give one concrete request and enough information to answer it.
+- Distinguish the agent next action from the user's next action.

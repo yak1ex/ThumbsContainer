@@ -23,7 +23,9 @@ The project has a buildable desktop baseline with completed registration, persis
 - Waiting on: user decision to proceed with T026
 - Required action: confirm T026 should begin, or identify any other priority work
 
-## Development plan
+## Current plan
+
+This ordered list expresses the agreed execution order. Task IDs provide stable identity only; their numbering does not imply priority or sequence. Continue actionable active work first. Otherwise, select the first actionable item here, skipping work that is blocked or waiting on the user without silently reordering the plan.
 
 Planning date: 2026-09-01
 
