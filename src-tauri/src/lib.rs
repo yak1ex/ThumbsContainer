@@ -3,19 +3,23 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::env;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 use walkdir::WalkDir;
 
 const REGISTER_CANCELLED: &str = "register_cancelled";
 const ARCHIVE_VIRTUAL_DEFAULT_NESTED_DEPTH: usize = 2;
 const ARCHIVE_VIRTUAL_MAX_NESTED_DEPTH: usize = 10;
+const DB_PATH_OVERRIDE_ENV: &str = "THUMBSCONTAINER_DB_PATH_OVERRIDE";
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct RegisterResult {
     scanned_files: usize,
     inserted_files: usize,
@@ -30,6 +34,91 @@ struct RegisterResult {
     queued_thumbnail_tasks: usize,
     background_job_id: Option<u64>,
     canceled: bool,
+    hashed_bytes: u64,
+    discovery_elapsed_ms: u64,
+    processing_elapsed_ms: u64,
+    postprocess_elapsed_ms: u64,
+    total_elapsed_ms: u64,
+}
+
+#[derive(Clone)]
+enum RegisterDiscoveryMode {
+    SinglePass,
+    DoublePass,
+}
+
+impl RegisterDiscoveryMode {
+    fn as_str(&self) -> &'static str {
+        match self {
+            RegisterDiscoveryMode::SinglePass => "single",
+            RegisterDiscoveryMode::DoublePass => "double",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RegistrationPerfOptions {
+    discovery_mode: RegisterDiscoveryMode,
+    hash_chunk_bytes: usize,
+}
+
+impl Default for RegistrationPerfOptions {
+    fn default() -> Self {
+        Self {
+            discovery_mode: RegisterDiscoveryMode::SinglePass,
+            hash_chunk_bytes: 1_048_576,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RegistrationBenchmarkCliOptions {
+    paths: Vec<String>,
+    runs: usize,
+    scenario: String,
+    start_delay_seconds: u64,
+    output_path: Option<String>,
+    db_path: Option<String>,
+    perf_options: RegistrationPerfOptions,
+    preset: String,
+}
+
+#[derive(Serialize)]
+struct RegistrationBenchmarkCliRunResult {
+    scenario: String,
+    folder_path: String,
+    run_index: usize,
+    discovery_mode: String,
+    hash_chunk_kib: u64,
+    wall_elapsed_ms: u64,
+    result: RegisterResult,
+}
+
+#[derive(Serialize)]
+struct RegistrationBenchmarkCliSummary {
+    preset: String,
+    discovery_mode: String,
+    hash_chunk_kib: u64,
+    runs_per_path: usize,
+    start_delay_seconds: u64,
+    db_path: Option<String>,
+    measurements: Vec<RegistrationBenchmarkCliRunResult>,
+}
+
+#[derive(Serialize)]
+struct RegistrationBenchmarkRecord {
+    id: i64,
+    folder_path: String,
+    scanned_files: i64,
+    inserted_files: i64,
+    updated_paths: i64,
+    skipped_files: i64,
+    hashed_bytes: i64,
+    discovery_elapsed_ms: i64,
+    processing_elapsed_ms: i64,
+    postprocess_elapsed_ms: i64,
+    total_elapsed_ms: i64,
+    created_at: String,
 }
 
 #[derive(Serialize)]
@@ -238,16 +327,168 @@ struct RegisterControl {
     cancel_flag: Mutex<Option<Arc<AtomicBool>>>,
 }
 
+fn parse_registration_benchmark_cli_args(
+    args: &[String],
+) -> Result<Option<RegistrationBenchmarkCliOptions>, String> {
+    if !args.iter().any(|arg| arg == "--register-benchmark") {
+        return Ok(None);
+    }
+
+    let mut options = RegistrationBenchmarkCliOptions {
+        paths: Vec::new(),
+        runs: 1,
+        scenario: "auto".to_string(),
+        start_delay_seconds: 0,
+        output_path: None,
+        db_path: None,
+        perf_options: RegistrationPerfOptions::default(),
+        preset: "with".to_string(),
+    };
+
+    let mut idx = 1usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--register-benchmark" => {}
+            "--bench-path" => {
+                idx += 1;
+                let Some(path) = args.get(idx) else {
+                    return Err("--bench-path requires a value".to_string());
+                };
+                options.paths.push(path.to_string());
+            }
+            "--bench-runs" => {
+                idx += 1;
+                let Some(value) = args.get(idx) else {
+                    return Err("--bench-runs requires a value".to_string());
+                };
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --bench-runs value: {value}"))?;
+                if parsed == 0 {
+                    return Err("--bench-runs must be >= 1".to_string());
+                }
+                options.runs = parsed;
+            }
+            "--bench-scenario" => {
+                idx += 1;
+                let Some(value) = args.get(idx) else {
+                    return Err("--bench-scenario requires a value".to_string());
+                };
+                options.scenario = value.to_string();
+            }
+            "--bench-start-delay-seconds" => {
+                idx += 1;
+                let Some(value) = args.get(idx) else {
+                    return Err("--bench-start-delay-seconds requires a value".to_string());
+                };
+                options.start_delay_seconds = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --bench-start-delay-seconds value: {value}"))?;
+            }
+            "--bench-db-path" => {
+                idx += 1;
+                let Some(value) = args.get(idx) else {
+                    return Err("--bench-db-path requires a value".to_string());
+                };
+                options.db_path = Some(value.to_string());
+            }
+            "--bench-output" => {
+                idx += 1;
+                let Some(value) = args.get(idx) else {
+                    return Err("--bench-output requires a value".to_string());
+                };
+                options.output_path = Some(value.to_string());
+            }
+            "--bench-preset" => {
+                idx += 1;
+                let Some(value) = args.get(idx) else {
+                    return Err("--bench-preset requires a value ('with' or 'without')".to_string());
+                };
+
+                match value.as_str() {
+                    "with" => {
+                        options.perf_options.discovery_mode = RegisterDiscoveryMode::SinglePass;
+                        options.perf_options.hash_chunk_bytes = 1_048_576;
+                        options.preset = "with".to_string();
+                    }
+                    "without" => {
+                        options.perf_options.discovery_mode = RegisterDiscoveryMode::DoublePass;
+                        options.perf_options.hash_chunk_bytes = 8 * 1024;
+                        options.preset = "without".to_string();
+                    }
+                    _ => {
+                        return Err(format!(
+                            "invalid --bench-preset value: {value} (use 'with' or 'without')"
+                        ));
+                    }
+                }
+            }
+            "--bench-discovery-mode" => {
+                idx += 1;
+                let Some(value) = args.get(idx) else {
+                    return Err("--bench-discovery-mode requires a value ('single' or 'double')".to_string());
+                };
+
+                options.perf_options.discovery_mode = match value.as_str() {
+                    "single" => RegisterDiscoveryMode::SinglePass,
+                    "double" => RegisterDiscoveryMode::DoublePass,
+                    _ => {
+                        return Err(format!(
+                            "invalid --bench-discovery-mode value: {value} (use 'single' or 'double')"
+                        ));
+                    }
+                };
+            }
+            "--bench-hash-chunk-kib" => {
+                idx += 1;
+                let Some(value) = args.get(idx) else {
+                    return Err("--bench-hash-chunk-kib requires a value".to_string());
+                };
+                let kib = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --bench-hash-chunk-kib value: {value}"))?;
+                if kib == 0 {
+                    return Err("--bench-hash-chunk-kib must be >= 1".to_string());
+                }
+                options.perf_options.hash_chunk_bytes = kib.saturating_mul(1024);
+            }
+            _ => {}
+        }
+
+        idx += 1;
+    }
+
+    if options.paths.is_empty() {
+        return Err("--register-benchmark requires one or more --bench-path values".to_string());
+    }
+
+    Ok(Some(options))
+}
+
 fn open_db(app: &tauri::AppHandle) -> Result<Connection, String> {
-    let app_data = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("failed to resolve app data dir: {e}"))?;
+    let db_path = if let Ok(override_path) = env::var(DB_PATH_OVERRIDE_ENV) {
+        let trimmed = override_path.trim();
+        if trimmed.is_empty() {
+            return Err(format!("{DB_PATH_OVERRIDE_ENV} is set but empty"));
+        }
+        PathBuf::from(trimmed)
+    } else {
+        let app_data = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("failed to resolve app data dir: {e}"))?;
 
-    std::fs::create_dir_all(&app_data)
-        .map_err(|e| format!("failed to create app data dir {:?}: {e}", app_data))?;
+        std::fs::create_dir_all(&app_data)
+            .map_err(|e| format!("failed to create app data dir {:?}: {e}", app_data))?;
 
-    let db_path = app_data.join("thumbscontainer.db");
+        app_data.join("thumbscontainer.db")
+    };
+
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create db parent dir {:?}: {e}", parent))?;
+    }
+
     let conn = Connection::open(db_path).map_err(|e| format!("failed to open db: {e}"))?;
     conn.execute("PRAGMA foreign_keys = ON", [])
         .map_err(|e| format!("failed to enable foreign keys: {e}"))?;
@@ -373,6 +614,7 @@ fn init_database(app: tauri::AppHandle) -> Result<String, String> {
     .map_err(|e| format!("failed to create schema: {e}"))?;
 
     ensure_app_settings_schema(&conn)?;
+    ensure_registration_benchmark_schema(&conn)?;
     ensure_archive_virtual_container_meta_schema(&conn)?;
     ensure_combined_container_meta_schema(&conn)?;
 
@@ -391,6 +633,32 @@ fn ensure_app_settings_schema(conn: &Connection) -> Result<(), String> {
         ",
     )
     .map_err(|e| format!("failed to create app settings table: {e}"))?;
+
+    Ok(())
+}
+
+fn ensure_registration_benchmark_schema(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS registration_benchmark_runs (
+            id INTEGER PRIMARY KEY,
+            folder_path TEXT NOT NULL,
+            scanned_files INTEGER NOT NULL,
+            inserted_files INTEGER NOT NULL,
+            updated_paths INTEGER NOT NULL,
+            skipped_files INTEGER NOT NULL,
+            hashed_bytes INTEGER NOT NULL,
+            discovery_elapsed_ms INTEGER NOT NULL,
+            processing_elapsed_ms INTEGER NOT NULL,
+            postprocess_elapsed_ms INTEGER NOT NULL,
+            total_elapsed_ms INTEGER NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_registration_benchmark_created_at
+            ON registration_benchmark_runs(created_at);
+        ",
+    )
+    .map_err(|e| format!("failed to create registration benchmark schema: {e}"))?;
 
     Ok(())
 }
@@ -478,7 +746,19 @@ fn ensure_archive_virtual_container_meta_schema(conn: &Connection) -> Result<(),
     )
     .map_err(|e| format!("failed to create archive virtual metadata table: {e}"))?;
 
-    let columns = pre_columns;
+    let mut columns_stmt = conn
+        .prepare("PRAGMA table_info(archive_virtual_container_meta)")
+        .map_err(|e| format!("failed to inspect archive virtual metadata columns: {e}"))?;
+    let columns_rows = columns_stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("failed to read archive virtual metadata columns: {e}"))?;
+
+    let mut columns: HashSet<String> = HashSet::new();
+    for row in columns_rows {
+        columns.insert(
+            row.map_err(|e| format!("failed to map archive virtual metadata column: {e}"))?,
+        );
+    }
 
     if !columns.contains("archive_container_id") {
         conn.execute(
@@ -2674,13 +2954,48 @@ fn rebuild_group_container_thumbnail_slots(
     Ok(())
 }
 
-fn hash_file<F>(path: &Path, cancel_flag: &Arc<AtomicBool>, mut on_progress: F) -> Result<String, String>
+fn collect_registration_file_entries(
+    root: &Path,
+    discovery_mode: &RegisterDiscoveryMode,
+) -> Result<(Vec<walkdir::DirEntry>, usize), String> {
+    let collect_entries = || {
+        WalkDir::new(root)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_file())
+            .collect::<Vec<_>>()
+    };
+
+    match discovery_mode {
+        RegisterDiscoveryMode::SinglePass => {
+            let entries = collect_entries();
+            let total = entries.len();
+            Ok((entries, total))
+        }
+        RegisterDiscoveryMode::DoublePass => {
+            let total = WalkDir::new(root)
+                .into_iter()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().is_file())
+                .count();
+            let entries = collect_entries();
+            Ok((entries, total))
+        }
+    }
+}
+
+fn hash_file<F>(
+    path: &Path,
+    cancel_flag: &Arc<AtomicBool>,
+    chunk_size_bytes: usize,
+    mut on_progress: F,
+) -> Result<String, String>
 where
     F: FnMut(u64),
 {
     let mut file = File::open(path).map_err(|e| format!("failed to open file {:?}: {e}", path))?;
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 1_048_576];
+    let mut buffer = vec![0u8; chunk_size_bytes.max(1024)];
     let mut processed: u64 = 0;
 
     loop {
@@ -2699,6 +3014,110 @@ where
     }
 
     Ok(hex::encode(hasher.finalize()))
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn to_i64_saturated(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn record_registration_benchmark_run(
+    conn: &Connection,
+    folder_path: &str,
+    result: &RegisterResult,
+) -> Result<(), String> {
+    conn.execute(
+        "
+        INSERT INTO registration_benchmark_runs (
+            folder_path,
+            scanned_files,
+            inserted_files,
+            updated_paths,
+            skipped_files,
+            hashed_bytes,
+            discovery_elapsed_ms,
+            processing_elapsed_ms,
+            postprocess_elapsed_ms,
+            total_elapsed_ms
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ",
+        params![
+            folder_path,
+            i64::try_from(result.scanned_files).unwrap_or(i64::MAX),
+            i64::try_from(result.inserted_files).unwrap_or(i64::MAX),
+            i64::try_from(result.updated_paths).unwrap_or(i64::MAX),
+            i64::try_from(result.skipped_files).unwrap_or(i64::MAX),
+            to_i64_saturated(result.hashed_bytes),
+            to_i64_saturated(result.discovery_elapsed_ms),
+            to_i64_saturated(result.processing_elapsed_ms),
+            to_i64_saturated(result.postprocess_elapsed_ms),
+            to_i64_saturated(result.total_elapsed_ms),
+        ],
+    )
+    .map_err(|e| format!("failed to store registration benchmark run: {e}"))?;
+
+    Ok(())
+}
+
+fn list_registration_benchmarks_for_connection(
+    conn: &Connection,
+    limit: u32,
+) -> Result<Vec<RegistrationBenchmarkRecord>, String> {
+    let cap = limit.min(1000).max(1);
+    let mut stmt = conn
+        .prepare(
+            "
+            SELECT
+                id,
+                folder_path,
+                scanned_files,
+                inserted_files,
+                updated_paths,
+                skipped_files,
+                hashed_bytes,
+                discovery_elapsed_ms,
+                processing_elapsed_ms,
+                postprocess_elapsed_ms,
+                total_elapsed_ms,
+                created_at
+            FROM registration_benchmark_runs
+            ORDER BY id DESC
+            LIMIT ?
+            ",
+        )
+        .map_err(|e| format!("failed to prepare registration benchmark list query: {e}"))?;
+
+    let rows = stmt
+        .query_map([cap], |row| {
+            Ok(RegistrationBenchmarkRecord {
+                id: row.get(0)?,
+                folder_path: row.get(1)?,
+                scanned_files: row.get(2)?,
+                inserted_files: row.get(3)?,
+                updated_paths: row.get(4)?,
+                skipped_files: row.get(5)?,
+                hashed_bytes: row.get(6)?,
+                discovery_elapsed_ms: row.get(7)?,
+                processing_elapsed_ms: row.get(8)?,
+                postprocess_elapsed_ms: row.get(9)?,
+                total_elapsed_ms: row.get(10)?,
+                created_at: row.get(11)?,
+            })
+        })
+        .map_err(|e| format!("failed to query registration benchmark runs: {e}"))?;
+
+    let mut records = Vec::new();
+    for row in rows {
+        records.push(
+            row.map_err(|e| format!("failed to map registration benchmark run row: {e}"))?,
+        );
+    }
+
+    Ok(records)
 }
 
 fn emit_register_progress(app: &tauri::AppHandle, progress: &RegisterProgress) {
@@ -2743,7 +3162,9 @@ fn register_folder_blocking(
     app: &tauri::AppHandle,
     folder_path: &str,
     cancel_flag: Arc<AtomicBool>,
+    perf_options: &RegistrationPerfOptions,
 ) -> Result<RegisterResult, String> {
+    let registration_started = Instant::now();
     let path = Path::new(folder_path);
     if !path.exists() || !path.is_dir() {
         return Err("folder_path does not exist or is not a directory".to_string());
@@ -2751,12 +3172,10 @@ fn register_folder_blocking(
 
     let conn = open_db(app)?;
 
-    let file_entries: Vec<_> = WalkDir::new(path)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file())
-        .collect();
-    let total_files = file_entries.len();
+    let discovery_started = Instant::now();
+    let (file_entries, total_files) =
+        collect_registration_file_entries(path, &perf_options.discovery_mode)?;
+    let discovery_elapsed_ms = elapsed_ms(discovery_started);
 
     let mut result = RegisterResult {
         scanned_files: 0,
@@ -2772,7 +3191,14 @@ fn register_folder_blocking(
         queued_thumbnail_tasks: 0,
         background_job_id: None,
         canceled: false,
+        hashed_bytes: 0,
+        discovery_elapsed_ms,
+        processing_elapsed_ms: 0,
+        postprocess_elapsed_ms: 0,
+        total_elapsed_ms: 0,
     };
+
+    let processing_started = Instant::now();
 
     emit_register_progress(
         app,
@@ -2837,7 +3263,13 @@ fn register_folder_blocking(
         );
 
         let mut last_file_emit_bytes: u64 = 0;
-        let hash = match hash_file(file_path, &cancel_flag, |processed_bytes| {
+        let mut file_hashed_bytes: u64 = 0;
+        let hash = match hash_file(
+            file_path,
+            &cancel_flag,
+            perf_options.hash_chunk_bytes,
+            |processed_bytes| {
+            file_hashed_bytes = processed_bytes;
             // Emit every 1 MiB or at file completion to avoid event flooding.
             if processed_bytes.saturating_sub(last_file_emit_bytes) >= 1_048_576 || processed_bytes >= size_u64 {
                 last_file_emit_bytes = processed_bytes;
@@ -2858,7 +3290,8 @@ fn register_folder_blocking(
                     },
                 );
             }
-        }) {
+        },
+        ) {
             Ok(v) => v,
             Err(err) if err == REGISTER_CANCELLED => {
                 result.canceled = true;
@@ -2869,6 +3302,7 @@ fn register_folder_blocking(
                 continue;
             }
         };
+        result.hashed_bytes = result.hashed_bytes.saturating_add(file_hashed_bytes);
 
         let path_text = file_path.to_string_lossy().to_string();
         let filename = file_path
@@ -3048,6 +3482,8 @@ fn register_folder_blocking(
         }
     }
 
+    result.processing_elapsed_ms = elapsed_ms(processing_started);
+
     emit_register_progress(
         app,
         &RegisterProgress {
@@ -3065,11 +3501,21 @@ fn register_folder_blocking(
         },
     );
 
+    let postprocess_started = Instant::now();
     if !result.canceled {
         let grouping = rebuild_image_group_containers(&conn, folder_path)?;
         result.created_group_containers = grouping.created;
         result.updated_group_containers = grouping.updated;
         rebuild_group_container_thumbnail_slots(&conn, folder_path, 16)?;
+    }
+    result.postprocess_elapsed_ms = elapsed_ms(postprocess_started);
+    result.total_elapsed_ms = elapsed_ms(registration_started);
+
+    if let Err(err) = record_registration_benchmark_run(&conn, folder_path, &result) {
+        eprintln!(
+            "failed to record registration benchmark run for {}: {}",
+            folder_path, err
+        );
     }
 
     Ok(result)
@@ -3579,6 +4025,15 @@ fn repair_stale_file_references(app: tauri::AppHandle) -> Result<StaleReferenceR
 }
 
 #[tauri::command]
+fn list_registration_benchmarks(
+    app: tauri::AppHandle,
+    limit: Option<u32>,
+) -> Result<Vec<RegistrationBenchmarkRecord>, String> {
+    let conn = open_db(&app)?;
+    list_registration_benchmarks_for_connection(&conn, limit.unwrap_or(50))
+}
+
+#[tauri::command]
 async fn register_folder(
     app: tauri::AppHandle,
     register_control: tauri::State<'_, RegisterControl>,
@@ -3594,8 +4049,9 @@ async fn register_folder(
     }
 
     let app_handle = app.clone();
+    let perf_options = RegistrationPerfOptions::default();
     let join_result = tauri::async_runtime::spawn_blocking(move || {
-        register_folder_blocking(&app_handle, &folder_path, cancel_flag)
+        register_folder_blocking(&app_handle, &folder_path, cancel_flag, &perf_options)
     })
         .await
         .map_err(|e| format!("registration task failed to join: {e}"));
@@ -4799,8 +5255,108 @@ fn save_file_classification(
     Ok("classification saved".to_string())
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
+fn execute_registration_benchmark_cli(
+    app: &tauri::AppHandle,
+    options: &RegistrationBenchmarkCliOptions,
+) -> Result<RegistrationBenchmarkCliSummary, String> {
+    if let Some(db_path) = &options.db_path {
+        env::set_var(DB_PATH_OVERRIDE_ENV, db_path);
+    }
+
+    init_database(app.clone())?;
+
+    if options.start_delay_seconds > 0 {
+        thread::sleep(Duration::from_secs(options.start_delay_seconds));
+    }
+
+    let mut measurements = Vec::new();
+    for folder_path in &options.paths {
+        let resolved_folder = std::fs::canonicalize(folder_path)
+            .unwrap_or_else(|_| PathBuf::from(folder_path))
+            .to_string_lossy()
+            .to_string();
+
+        for run_index in 1..=options.runs {
+            let run_started = Instant::now();
+            let result = register_folder_blocking(
+                app,
+                &resolved_folder,
+                Arc::new(AtomicBool::new(false)),
+                &options.perf_options,
+            )?;
+
+            measurements.push(RegistrationBenchmarkCliRunResult {
+                scenario: options.scenario.clone(),
+                folder_path: resolved_folder.clone(),
+                run_index,
+                discovery_mode: options.perf_options.discovery_mode.as_str().to_string(),
+                hash_chunk_kib: u64::try_from(options.perf_options.hash_chunk_bytes / 1024)
+                    .unwrap_or(u64::MAX),
+                wall_elapsed_ms: elapsed_ms(run_started),
+                result,
+            });
+        }
+    }
+
+    if options.db_path.is_some() {
+        env::remove_var(DB_PATH_OVERRIDE_ENV);
+    }
+
+    Ok(RegistrationBenchmarkCliSummary {
+        preset: options.preset.clone(),
+        discovery_mode: options.perf_options.discovery_mode.as_str().to_string(),
+        hash_chunk_kib: u64::try_from(options.perf_options.hash_chunk_bytes / 1024)
+            .unwrap_or(u64::MAX),
+        runs_per_path: options.runs,
+        start_delay_seconds: options.start_delay_seconds,
+        db_path: options.db_path.clone(),
+        measurements,
+    })
+}
+
+fn run_registration_benchmark_cli(options: RegistrationBenchmarkCliOptions) -> Result<(), String> {
+    let options_for_setup = Arc::new(options);
+
+    tauri::Builder::default()
+        .setup(move |app| {
+            let outcome = execute_registration_benchmark_cli(app.handle(), options_for_setup.as_ref());
+
+            match outcome {
+                Ok(summary) => {
+                    let output = serde_json::to_string_pretty(&summary)
+                        .map_err(|e| e.to_string())
+                        .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
+
+                    println!("{output}");
+
+                    if let Some(output_path) = &options_for_setup.output_path {
+                        if let Some(parent) = Path::new(output_path).parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if let Err(err) = std::fs::write(output_path, output.as_bytes()) {
+                            eprintln!(
+                                "failed to write benchmark output file {}: {}",
+                                output_path, err
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    eprintln!("registration benchmark failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+        })
+        .run(tauri::generate_context!())
+        .map_err(|e| format!("failed to launch benchmark mode: {e}"))?;
+
+    Ok(())
+}
+
+fn run_tauri_app() {
     tauri::Builder::default()
         .manage(RegisterControl::default())
         .plugin(tauri_plugin_opener::init())
@@ -4819,6 +5375,7 @@ pub fn run() {
             inspect_thumbnail_cache,
             cleanup_thumbnail_cache,
             repair_stale_file_references,
+            list_registration_benchmarks,
             search_files,
             list_duplicate_groups,
             get_duplicate_overview,
@@ -4841,14 +5398,31 @@ pub fn run() {
         .expect("error while running tauri application");
 }
 
+pub fn run_with_cli_args(args: &[String]) -> Result<(), String> {
+    match parse_registration_benchmark_cli_args(args)? {
+        Some(options) => run_registration_benchmark_cli(options),
+        None => {
+            run_tauri_app();
+            Ok(())
+        }
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    run_tauri_app();
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         archive_traversal_depth_for_connection, build_non_leaf_aggregate_slots,
         collect_media_and_nested_archives_in_dir, detect_container_type,
         file_has_duplicate_peer, is_archive_container_extension,
-        list_duplicate_groups_for_connection, normalize_extension_from_path,
+        list_duplicate_groups_for_connection, list_registration_benchmarks_for_connection,
+        normalize_extension_from_path,
         path_is_quarantine_path, repair_stale_file_references_for_connection,
+        record_registration_benchmark_run,
         scan_archive_extracted_images, split_tags_csv,
         set_archive_traversal_depth_for_connection, unique_destination_path,
         update_file_record_and_container_for_move, upsert_file_container,
@@ -5332,6 +5906,84 @@ mod tests {
             )
             .expect("file should still be linked to a container");
         assert_eq!(linked_container_id, updated_container);
+    }
+
+    #[test]
+    fn registration_benchmark_runs_are_recorded_and_ordered() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        conn.execute_batch(
+            "
+            CREATE TABLE registration_benchmark_runs (
+                id INTEGER PRIMARY KEY,
+                folder_path TEXT NOT NULL,
+                scanned_files INTEGER NOT NULL,
+                inserted_files INTEGER NOT NULL,
+                updated_paths INTEGER NOT NULL,
+                skipped_files INTEGER NOT NULL,
+                hashed_bytes INTEGER NOT NULL,
+                discovery_elapsed_ms INTEGER NOT NULL,
+                processing_elapsed_ms INTEGER NOT NULL,
+                postprocess_elapsed_ms INTEGER NOT NULL,
+                total_elapsed_ms INTEGER NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            ",
+        )
+        .expect("registration benchmark schema should be creatable");
+
+        let first = super::RegisterResult {
+            scanned_files: 10,
+            inserted_files: 10,
+            updated_paths: 0,
+            skipped_files: 0,
+            created_containers: 10,
+            updated_containers: 0,
+            created_group_containers: 1,
+            updated_group_containers: 0,
+            created_thumbnails: 10,
+            updated_thumbnails: 0,
+            queued_thumbnail_tasks: 0,
+            background_job_id: None,
+            canceled: false,
+            hashed_bytes: 5_000,
+            discovery_elapsed_ms: 30,
+            processing_elapsed_ms: 120,
+            postprocess_elapsed_ms: 20,
+            total_elapsed_ms: 170,
+        };
+        record_registration_benchmark_run(&conn, "C:/dataset/a", &first)
+            .expect("first benchmark run should be recorded");
+
+        let second = super::RegisterResult {
+            scanned_files: 12,
+            inserted_files: 11,
+            updated_paths: 1,
+            skipped_files: 0,
+            created_containers: 11,
+            updated_containers: 1,
+            created_group_containers: 1,
+            updated_group_containers: 0,
+            created_thumbnails: 11,
+            updated_thumbnails: 1,
+            queued_thumbnail_tasks: 0,
+            background_job_id: None,
+            canceled: false,
+            hashed_bytes: 8_000,
+            discovery_elapsed_ms: 25,
+            processing_elapsed_ms: 100,
+            postprocess_elapsed_ms: 15,
+            total_elapsed_ms: 140,
+        };
+        record_registration_benchmark_run(&conn, "C:/dataset/b", &second)
+            .expect("second benchmark run should be recorded");
+
+        let runs = list_registration_benchmarks_for_connection(&conn, 10)
+            .expect("benchmark list should load");
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].folder_path, "C:/dataset/b");
+        assert_eq!(runs[0].hashed_bytes, 8_000);
+        assert_eq!(runs[1].folder_path, "C:/dataset/a");
+        assert_eq!(runs[1].total_elapsed_ms, 170);
     }
 
     #[test]

@@ -18,6 +18,37 @@
     queued_thumbnail_tasks: number;
     background_job_id: number | null;
     canceled: boolean;
+    hashed_bytes: number;
+    discovery_elapsed_ms: number;
+    processing_elapsed_ms: number;
+    postprocess_elapsed_ms: number;
+    total_elapsed_ms: number;
+  };
+
+  type RegistrationBenchmarkRecord = {
+    id: number;
+    folder_path: string;
+    scanned_files: number;
+    inserted_files: number;
+    updated_paths: number;
+    skipped_files: number;
+    hashed_bytes: number;
+    discovery_elapsed_ms: number;
+    processing_elapsed_ms: number;
+    postprocess_elapsed_ms: number;
+    total_elapsed_ms: number;
+    created_at: string;
+  };
+
+  type RegistrationBenchmarkComparison = {
+    folder_path: string;
+    latest: RegistrationBenchmarkRecord;
+    previous: RegistrationBenchmarkRecord | null;
+    total_elapsed_delta_ms: number | null;
+    processing_elapsed_delta_ms: number | null;
+    latest_throughput_mib_per_s: number | null;
+    previous_throughput_mib_per_s: number | null;
+    throughput_delta_mib_per_s: number | null;
   };
 
   type ThumbnailJobProgress = {
@@ -189,6 +220,7 @@
   let maintenanceBusy = $state(false);
   let lastMaintenance = $state<ThumbnailMaintenanceResult | null>(null);
   let lastStaleRepair = $state<StaleReferenceRepairSummary | null>(null);
+  let registrationBenchmarks = $state<RegistrationBenchmarkRecord[]>([]);
   let searchResults = $state<FileRecord[]>([]);
   let searchContainerResults = $state<ContainerRecord[]>([]);
   let duplicateGroups = $state<DuplicateGroupRecord[]>([]);
@@ -253,6 +285,56 @@
     );
   });
 
+  const benchmarkComparisons = $derived.by((): RegistrationBenchmarkComparison[] => {
+    if (registrationBenchmarks.length === 0) {
+      return [];
+    }
+
+    const runsByFolder = new Map<string, RegistrationBenchmarkRecord[]>();
+    for (const run of registrationBenchmarks) {
+      const key = run.folder_path;
+      const existing = runsByFolder.get(key);
+      if (existing) {
+        existing.push(run);
+      } else {
+        runsByFolder.set(key, [run]);
+      }
+    }
+
+    const rows: RegistrationBenchmarkComparison[] = [];
+    for (const [folderPath, runs] of runsByFolder.entries()) {
+      runs.sort((a, b) => b.id - a.id);
+      const latest = runs[0];
+      const previous = runs.length > 1 ? runs[1] : null;
+
+      const latestThroughput = throughputMibPerSecond(latest.hashed_bytes, latest.processing_elapsed_ms);
+      const previousThroughput = previous
+        ? throughputMibPerSecond(previous.hashed_bytes, previous.processing_elapsed_ms)
+        : null;
+
+      rows.push({
+        folder_path: folderPath,
+        latest,
+        previous,
+        total_elapsed_delta_ms: previous
+          ? latest.total_elapsed_ms - previous.total_elapsed_ms
+          : null,
+        processing_elapsed_delta_ms: previous
+          ? latest.processing_elapsed_ms - previous.processing_elapsed_ms
+          : null,
+        latest_throughput_mib_per_s: latestThroughput,
+        previous_throughput_mib_per_s: previousThroughput,
+        throughput_delta_mib_per_s:
+          latestThroughput !== null && previousThroughput !== null
+            ? latestThroughput - previousThroughput
+            : null
+      });
+    }
+
+    rows.sort((a, b) => b.latest.id - a.latest.id);
+    return rows;
+  });
+
   function formatBytes(bytes: number): string {
     if (!Number.isFinite(bytes) || bytes < 0) {
       return "0 B";
@@ -289,6 +371,75 @@
     const hours = Math.floor(mins / 60);
     const remMins = mins % 60;
     return `${hours}h ${remMins}m`;
+  }
+
+  function formatElapsedMs(ms: number): string {
+    if (!Number.isFinite(ms) || ms < 0) {
+      return "0 ms";
+    }
+
+    if (ms < 1000) {
+      return `${Math.round(ms)} ms`;
+    }
+
+    const sec = ms / 1000;
+    if (sec < 60) {
+      return `${sec.toFixed(2)} s`;
+    }
+
+    const mins = Math.floor(sec / 60);
+    const rem = sec % 60;
+    return `${mins}m ${rem.toFixed(1)}s`;
+  }
+
+  function formatMibPerSecond(bytes: number, elapsedMs: number): string {
+    const throughput = throughputMibPerSecond(bytes, elapsedMs);
+    if (throughput === null) {
+      return "--";
+    }
+
+    return `${throughput.toFixed(2)} MiB/s`;
+  }
+
+  function throughputMibPerSecond(bytes: number, elapsedMs: number): number | null {
+    if (!Number.isFinite(bytes) || !Number.isFinite(elapsedMs) || bytes <= 0 || elapsedMs <= 0) {
+      return null;
+    }
+
+    const mib = bytes / (1024 * 1024);
+    const seconds = elapsedMs / 1000;
+    if (seconds <= 0) {
+      return null;
+    }
+
+    return mib / seconds;
+  }
+
+  function formatDeltaMs(deltaMs: number | null): string {
+    if (deltaMs === null || !Number.isFinite(deltaMs)) {
+      return "--";
+    }
+
+    if (deltaMs === 0) {
+      return "0 ms";
+    }
+
+    const sign = deltaMs > 0 ? "+" : "-";
+    const absMs = Math.abs(deltaMs);
+    return `${sign}${formatElapsedMs(absMs)}`;
+  }
+
+  function formatDeltaMibPerSecond(delta: number | null): string {
+    if (delta === null || !Number.isFinite(delta)) {
+      return "--";
+    }
+
+    if (delta === 0) {
+      return "0.00 MiB/s";
+    }
+
+    const sign = delta > 0 ? "+" : "-";
+    return `${sign}${Math.abs(delta).toFixed(2)} MiB/s`;
   }
 
   function displayThumbnailUrl(file: FileRecord): string | null {
@@ -336,6 +487,17 @@
 
   async function loadRecentFiles() {
     recentFiles = await invoke<FileRecord[]>("list_recent_files", { limit: 25 });
+  }
+
+  async function loadRegistrationBenchmarks() {
+    try {
+      registrationBenchmarks = await invoke<RegistrationBenchmarkRecord[]>(
+        "list_registration_benchmarks",
+        { limit: 10 }
+      );
+    } catch (error) {
+      statusMessage = `Failed to load registration benchmarks: ${String(error)}`;
+    }
   }
 
   async function loadDuplicateGroups() {
@@ -968,6 +1130,7 @@
       await loadDuplicateOverview();
       await loadDuplicateGroups();
       await loadQuarantinedDuplicates();
+      await loadRegistrationBenchmarks();
     } catch (error) {
       statusMessage = `Initialization failed: ${String(error)}`;
     }
@@ -1132,6 +1295,7 @@
       await loadDuplicateOverview();
       await loadDuplicateGroups();
       await loadQuarantinedDuplicates();
+      await loadRegistrationBenchmarks();
     } catch (error) {
       statusMessage = `Registration failed: ${String(error)}`;
     } finally {
@@ -1806,6 +1970,9 @@
         <button type="button" class="secondary" onclick={repairStaleReferences} disabled={loading || maintenanceBusy}>
           {maintenanceBusy ? "Working..." : "Repair stale references"}
         </button>
+        <button type="button" class="secondary" onclick={loadRegistrationBenchmarks} disabled={loading || maintenanceBusy}>
+          Refresh benchmarks
+        </button>
       </div>
     </form>
 
@@ -1846,6 +2013,50 @@
         <p>Thumbnails queued: <strong>{lastResult.queued_thumbnail_tasks}</strong></p>
         <p>Thumbnails created: <strong>{lastResult.created_thumbnails}</strong></p>
         <p>Thumbnails updated: <strong>{lastResult.updated_thumbnails}</strong></p>
+        <p>Hashed bytes: <strong>{formatBytes(lastResult.hashed_bytes)}</strong></p>
+        <p>Discovery time: <strong>{formatElapsedMs(lastResult.discovery_elapsed_ms)}</strong></p>
+        <p>Processing time: <strong>{formatElapsedMs(lastResult.processing_elapsed_ms)}</strong></p>
+        <p>Postprocess time: <strong>{formatElapsedMs(lastResult.postprocess_elapsed_ms)}</strong></p>
+        <p>Total time: <strong>{formatElapsedMs(lastResult.total_elapsed_ms)}</strong></p>
+        <p>Hash throughput: <strong>{formatMibPerSecond(lastResult.hashed_bytes, lastResult.processing_elapsed_ms)}</strong></p>
+      </div>
+    {/if}
+
+    {#if registrationBenchmarks.length > 0}
+      <div class="panel">
+        <h3>Recent Registration Benchmarks</h3>
+        <div class="result-grid">
+          {#each registrationBenchmarks as run}
+            <p>Run #{run.id}: <strong>{run.folder_path.split(/[/\\]/).pop() ?? run.folder_path}</strong></p>
+            <p>Created at: <strong>{run.created_at}</strong></p>
+            <p>Scanned: <strong>{run.scanned_files}</strong></p>
+            <p>Inserted: <strong>{run.inserted_files}</strong></p>
+            <p>Moved updates: <strong>{run.updated_paths}</strong></p>
+            <p>Skipped: <strong>{run.skipped_files}</strong></p>
+            <p>Hashed bytes: <strong>{formatBytes(run.hashed_bytes)}</strong></p>
+            <p>Discovery time: <strong>{formatElapsedMs(run.discovery_elapsed_ms)}</strong></p>
+            <p>Processing time: <strong>{formatElapsedMs(run.processing_elapsed_ms)}</strong></p>
+            <p>Postprocess time: <strong>{formatElapsedMs(run.postprocess_elapsed_ms)}</strong></p>
+            <p>Total time: <strong>{formatElapsedMs(run.total_elapsed_ms)}</strong></p>
+            <p>Hash throughput: <strong>{formatMibPerSecond(run.hashed_bytes, run.processing_elapsed_ms)}</strong></p>
+          {/each}
+        </div>
+
+        <h3>Folder Delta (Latest vs Previous)</h3>
+        <div class="result-grid">
+          {#each benchmarkComparisons as comparison}
+            <p>Folder: <strong>{comparison.folder_path.split(/[/\\]/).pop() ?? comparison.folder_path}</strong></p>
+            <p>Latest run: <strong>#{comparison.latest.id}</strong></p>
+            <p>Previous run: <strong>{comparison.previous ? `#${comparison.previous.id}` : "N/A"}</strong></p>
+            <p>Latest total time: <strong>{formatElapsedMs(comparison.latest.total_elapsed_ms)}</strong></p>
+            <p>Delta total time: <strong>{formatDeltaMs(comparison.total_elapsed_delta_ms)}</strong></p>
+            <p>Latest processing time: <strong>{formatElapsedMs(comparison.latest.processing_elapsed_ms)}</strong></p>
+            <p>Delta processing time: <strong>{formatDeltaMs(comparison.processing_elapsed_delta_ms)}</strong></p>
+            <p>Latest throughput: <strong>{comparison.latest_throughput_mib_per_s === null ? "--" : `${comparison.latest_throughput_mib_per_s.toFixed(2)} MiB/s`}</strong></p>
+            <p>Previous throughput: <strong>{comparison.previous_throughput_mib_per_s === null ? "--" : `${comparison.previous_throughput_mib_per_s.toFixed(2)} MiB/s`}</strong></p>
+            <p>Delta throughput: <strong>{formatDeltaMibPerSecond(comparison.throughput_delta_mib_per_s)}</strong></p>
+          {/each}
+        </div>
       </div>
     {/if}
 

@@ -17,9 +17,9 @@ The project has a buildable desktop baseline with completed registration, persis
 
 ## Active task
 
-- Task: T024 / T025
-- Current step: T026 stale file and quarantine cleanup is complete and verified in the backend. Remaining active work is the in-progress performance and extension targeting tasks.
-- Next step: Continue the remaining in-progress work in T024 and T025, or pick the next pending task from the ledger based on product priority.
+- Task: T025
+- Current step: T024 performance work is closed with accepted proxy-baseline evidence and policy guardrails. Remaining active work is extension-targeting verification.
+- Next step: Complete T025 real-world extractor and ffmpeg validation, then continue the next pending task from the priority order.
 - Waiting on: none
 - Required action: none
 
@@ -617,7 +617,7 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
 
 ### T024 - Improve registration performance for network storage
 
-- Status: in progress
+- Status: completed
 - Objective: Reduce registration latency and redundant I/O overhead for CIFS or SMB-hosted media without changing correctness guarantees.
 - Scope:
   - Remove avoidable multi-pass directory traversal overhead.
@@ -629,17 +629,49 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
 - Implemented:
   - Registration file discovery was changed from two full directory traversals to a single discovery pass reused for both totals and processing.
   - Hashing read chunk size was increased from 8 KiB to 1 MiB to reduce read-call overhead on network storage paths.
+  - Added registration performance telemetry in `register_folder` results: `hashed_bytes` plus phase timing fields (`discovery_elapsed_ms`, `processing_elapsed_ms`, `postprocess_elapsed_ms`, `total_elapsed_ms`) to support repeatable before-versus-after benchmarking without changing registration correctness behavior.
+  - Added persistent benchmark-run capture in SQLite (`registration_benchmark_runs`) and a `list_registration_benchmarks` command so registration timing and hashed-byte metrics can be reviewed across multiple runs.
+  - Added frontend benchmark visibility for T024: registration results now show hashed-byte and phase-timing metrics, and a `Recent Registration Benchmarks` panel with refresh control reads persisted runs from `list_registration_benchmarks`.
+  - Added frontend benchmark comparison workflow for T024: per-folder latest-versus-previous deltas for total time, processing time, and hash throughput are now computed and displayed to support quick before-versus-after assessment.
+  - Added runtime-selectable registration performance options for measurement scenarios: discovery mode (`single` or `double` pass) and hash chunk size (`--bench-hash-chunk-kib`).
+  - Added benchmark CLI mode to the desktop binary (`--register-benchmark`) with options for registration paths, startup delay, DB path override, preset selection (`with` or `without` T024 improvements), run count, and JSON output file.
+  - Added DB-path override support in backend DB opening logic for benchmark runs (`THUMBSCONTAINER_DB_PATH_OVERRIDE`) so benchmark DB state can be isolated per scenario.
+  - Reworked benchmark harness script `scripts/t024-benchmark-harness.ps1` into an app-driven wrapper that runs the real registration benchmark mode for both presets and writes pre/post JSON artifacts plus a delta report.
+  - Extended `scripts/t024-benchmark-harness.ps1` to execute cold and warm scenarios in one command (`-Modes cold,warm`) with optional warmup runs and per-scenario artifact labeling.
+  - Fixed fresh-database schema initialization for archive virtual metadata by inspecting columns after `CREATE TABLE`, preventing duplicate-column migration failures during isolated benchmark DB runs.
   - Documented next-step candidates: metadata-assisted change detection policy, batched DB transactions for registration writes, and configurable hashing or preview strategy for remote shares.
+  - Defined and accepted T024 policy guardrails for optional reduced hashing or metadata-fast paths: default registration remains full-hash and correctness-preserving; any future faster path must be explicit opt-in, clearly labeled as non-default evidence mode, and must not replace canonical hash-based identity used by duplicate and move-safety behavior.
 - Verification:
   - `npm run check` passed.
   - `npm run build` passed.
   - `cargo check` passed.
   - `cargo test --lib` passed (9 passed, 0 failed).
+  - Latest milestone checks passed: `cargo check`; `cargo test --lib` (14 passed, 0 failed).
+  - Latest milestone checks passed: `cargo check`; `cargo test --lib` (15 passed, 0 failed).
+  - Latest milestone checks passed: `npm run check`; `cargo check`; `cargo test --lib` (15 passed, 0 failed).
+  - Latest milestone checks passed: `npm run check` (0 errors, 0 warnings).
+  - User verification provided three registration benchmark runs on representative datasets:
+    - Run A: scanned 21 files, hashed 3.5 GB, processing 16m 39.4s, total 16m 39.4s, throughput 3.59 MiB/s.
+    - Run B: scanned 370 files, hashed 3.3 GB, processing 14m 48.9s, total 14m 52.3s, throughput 3.79 MiB/s.
+    - Run C: scanned 602 files, hashed 455.9 GB, processing 777m 59.1s, total 778m 0.2s, throughput 10.00 MiB/s.
+  - User verification confirms registration time is processing-dominated; discovery and postprocess durations are negligible in comparison on these runs.
+  - Latest milestone checks passed: `cargo check`; `cargo test --lib` (15 passed, 0 failed).
+  - App-driven benchmark CLI smoke test passed on a local sample folder for both presets (`without` and `with`) and produced expected JSON artifacts and report output via `scripts/t024-benchmark-harness.ps1`.
+  - Cold and warm combined-mode smoke test passed via `scripts/t024-benchmark-harness.ps1 -Runs 1 -Modes cold,warm -WarmupRuns 1`, producing both scenario sections and labeled artifacts in `report.md`.
+  - User-run harness results were captured with one benchmark target (`-Runs 3 -Modes cold,warm -WarmupRuns 1`, path intentionally redacted):
+    - Cold scenario median improved from `1413.88s` (`without`) to `448.65s` (`with`), delta `-965.23s` (`-68.27%`).
+    - Warm scenario median improved from `363.55s` (`without`) to `358.91s` (`with`), delta `-4.65s` (`-1.28%`).
+    - Throughput medians increased from `9.26` to `9.86 MiB/s` (`+6.47%`) for cold and from `11.81` to `11.96 MiB/s` (`+1.24%`) for warm.
+    - Cold `without` runs showed high variance (`461.85s` to `1413.88s`), while warm runs were tightly clustered for both presets.
+  - Attempted strict baseline execution from pre-T024 commit `76d4545` in an isolated worktree. The baseline entrypoint (`src-tauri/src/main.rs`) only calls `tauri_app_lib::run()` and the pre-T024 backend has no `--register-benchmark` CLI options, so the same non-interactive harness command cannot be executed on both revisions without backporting instrumentation.
+  - User approved Option A to accept the validated `without` vs `with` preset comparison as the pre/post proxy baseline for T024 performance evidence.
+  - User approved policy closure for optional fast-path behavior with explicit correctness guardrails and non-default opt-in constraints.
 - Remaining:
-  - Validate performance improvement magnitude against representative CIFS datasets and compare before versus after throughput.
-  - Decide policy for optional reduced hashing or metadata-fast paths when correctness and collision-risk trade-offs are explicit.
+  - None.
 - Notes:
   - Current improvements are low-risk and preserve existing registration correctness semantics.
+  - Throughput variability across datasets is expected because file size distribution, network conditions, and media mix differ significantly between runs.
+  - Future fast-path experimentation remains permissible only under explicit opt-in and must preserve canonical full-hash semantics for persisted identity.
 
 ### T025 - Expand media and archive extension targeting
 
@@ -768,6 +800,18 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
   - Undo and Purge actions must remain explicit and user-confirmed.
   - Automatic purge on app exit is not enabled by default; it requires a separate explicit policy decision.
 - Related tasks: T010
+
+### D007 - Keep full-hash registration as default correctness path
+
+- Date: 2026-09-30
+- Status: accepted
+- Decision: Default registration behavior remains full-hash and correctness-preserving. Any reduced-hashing or metadata-fast path may be added only as explicit opt-in and must be clearly labeled as non-default evidence or experiment mode.
+- Rationale: Network-share performance pressure exists, but canonical identity and duplicate or move safety must not regress through probabilistic or partial-identification defaults.
+- Consequences:
+  - Canonical persisted identity continues to rely on full hashing in default registration workflows.
+  - Future faster paths must be isolated behind explicit user or operator choice and must not silently replace default semantics.
+  - Benchmark or experiment output for faster paths must remain distinguishable from default correctness-mode evidence.
+- Related tasks: T024
 
 ## Blocked items
 
