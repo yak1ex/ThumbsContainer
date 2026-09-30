@@ -5419,6 +5419,7 @@ mod tests {
         archive_traversal_depth_for_connection, build_non_leaf_aggregate_slots,
         collect_media_and_nested_archives_in_dir, detect_container_type,
         file_has_duplicate_peer, is_archive_container_extension,
+        is_image_extension, is_video_extension,
         list_duplicate_groups_for_connection, list_registration_benchmarks_for_connection,
         normalize_extension_from_path,
         path_is_quarantine_path, repair_stale_file_references_for_connection,
@@ -5988,18 +5989,23 @@ mod tests {
 
     #[test]
     fn detect_container_type_covers_added_extensions() {
-        assert_eq!(detect_container_type("video.m2ts"), "video");
-        assert_eq!(detect_container_type("video.wmv"), "video");
-        assert_eq!(detect_container_type("image.bmp"), "image");
-        assert_eq!(detect_container_type("image.jpe"), "image");
-        assert_eq!(detect_container_type("doc.pdf"), "archive");
-        assert_eq!(detect_container_type("disk.iso"), "archive");
-    }
+        for ext in [
+            "3gp", "asf", "divx", "flv", "m2t", "m2ts", "m4v", "mov", "mpeg", "mpg",
+            "ogm", "rm", "swf", "ts", "vg2", "wmv",
+        ] {
+            assert_eq!(detect_container_type(&format!("video.{ext}")), "video");
+            assert!(is_video_extension(ext));
+        }
 
-    #[test]
-    fn archive_container_extension_covers_iso_and_pdf() {
-        assert!(is_archive_container_extension("iso"));
-        assert!(is_archive_container_extension("pdf"));
+        for ext in ["bmp", "jpe"] {
+            assert_eq!(detect_container_type(&format!("image.{ext}")), "image");
+            assert!(is_image_extension(ext));
+        }
+
+        for ext in ["pdf", "iso"] {
+            assert_eq!(detect_container_type(&format!("file.{ext}")), "archive");
+            assert!(is_archive_container_extension(ext));
+        }
     }
 
     #[test]

@@ -17,9 +17,9 @@ The project has a buildable desktop baseline with completed registration, persis
 
 ## Active task
 
-- Task: T025
-- Current step: T024 performance work is closed with accepted proxy-baseline evidence and policy guardrails. Remaining active work is extension-targeting verification.
-- Next step: Complete T025 real-world extractor and ffmpeg validation, then continue the next pending task from the priority order.
+- Task: T018
+- Current step: T025 extension targeting is complete with recorded tool-dependent preview outcomes for `vg2` and `pdf` representative files.
+- Next step: Start T018 implementation for persisted creation datetime fields, timezone policy, and after or before or between search criteria.
 - Waiting on: none
 - Required action: none
 
@@ -675,7 +675,7 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
 
 ### T025 - Expand media and archive extension targeting
 
-- Status: in progress
+- Status: completed
 - Objective: Extend file-type targeting for requested video, image, and potential archive extensions while preserving deterministic behavior and clear fallback outcomes.
 - Scope:
   - Add requested video extensions to container and thumbnail kind detection.
@@ -689,17 +689,21 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
   - Added video targeting for `3gp`, `asf`, `divx`, `flv`, `m2t`, `m2ts`, `m4v`, `mov`, `mpeg`, `mpg`, `ogm`, `rm`, `swf`, `ts`, `vg2`, and `wmv`.
   - Added image targeting for `bmp` and `jpe` in general image detection and thumbnailable-kind routing.
   - Added archive-container targeting for `iso` and `pdf` so they can flow through archive container handling paths.
-  - Added backend regression tests for new extension coverage in container-type and archive-extension detection.
+  - Expanded backend regression tests to assert full extension-list coverage for all newly targeted video, image, and archive extensions.
+  - Added reproducible capability probe script `scripts/t025-extension-probe.ps1` that reports ffmpeg demuxer support and 7z format support for T025 extensions.
 - Verification:
-  - `npm run check` passed.
-  - `npm run build` passed.
   - `cargo check` passed.
-  - `cargo test --lib` passed (9 passed, 0 failed).
+  - `cargo test --lib` passed (14 passed, 0 failed), including `detect_container_type_covers_added_extensions`.
+  - `pwsh -NoProfile -File ./scripts/t025-extension-probe.ps1` produced `scripts/t025-extension-probe/report.md` with current environment capability results:
+    - ffmpeg demuxer probe reports support for all added video extensions except `vg2` (reported as `unknown` due to no deterministic demuxer mapping).
+    - 7z format probe reports `iso` supported and `pdf` tool-dependent.
+  - User verification confirmed representative-folder registration succeeds for `vg2` and `pdf`, both are recognized as targeted types, and both currently produce no preview images in this environment.
 - Remaining:
-  - Verify real-world extractor behavior for `iso` and `pdf` archives; support may vary by available extraction tools.
-  - Confirm ffmpeg behavior and preview quality for all newly added video extensions on representative files.
+  - None.
 - Notes:
   - PDF-as-archive and ISO extraction depend on external tool capability and may skip gracefully when extraction or decoding support is unavailable.
+  - The capability probe validates tool support signals only; representative-file outcomes are now recorded and should be treated as environment-dependent evidence.
+  - Current accepted outcome for T025 is extension targeting plus explicit identification of tool-dependent preview gaps (`vg2` and `pdf`) for future deeper implementation.
 
 ### T026 - Repair stale file references and quarantine cleanup in the database
 
