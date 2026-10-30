@@ -70,6 +70,7 @@
     hash: string;
     size: number;
     created_at: string;
+    source_created_unix_ms: number | null;
     thumbnail_path: string | null;
     thumbnail_data_url: string | null;
   };
@@ -81,6 +82,7 @@
     hash: string;
     size: number;
     created_at: string;
+    source_created_unix_ms: number | null;
     thumbnail_path: string | null;
     thumbnail_data_url: string | null;
     tags: string[];
@@ -250,6 +252,9 @@
   let searchFilename = $state("");
   let searchTag = $state("");
   let searchMinRating = $state("");
+  let searchCreatedFilterMode = $state<"any" | "after" | "before" | "between">("any");
+  let searchCreatedAfterLocal = $state("");
+  let searchCreatedBeforeLocal = $state("");
   let searchIncludeContainers = $state(true);
   let searchIncludeArchiveVirtual = $state(true);
   let searchRespectCombinedChildVisibility = $state(true);
@@ -450,6 +455,20 @@
       return file.thumbnail_path;
     }
     return null;
+  }
+
+  function formatFileCreatedAt(file: { created_at: string; source_created_unix_ms: number | null }): string {
+    if (file.source_created_unix_ms !== null && Number.isFinite(file.source_created_unix_ms)) {
+      const dt = new Date(file.source_created_unix_ms);
+      if (!Number.isNaN(dt.getTime())) {
+        return dt.toLocaleString();
+      }
+    }
+
+    if (file.created_at.trim()) {
+      return file.created_at;
+    }
+    return "-";
   }
 
   function hasThumbnail(file: FileRecord): boolean {
@@ -1146,12 +1165,58 @@
     searchRan = true;
     statusMessage = "Searching...";
 
+    const normalizeDateTimeToUnixMs = (value: string): number | null => {
+      const trimmed = value.trim();
+      if (!trimmed) {
+        return null;
+      }
+      const parsed = new Date(trimmed);
+      if (Number.isNaN(parsed.getTime())) {
+        return null;
+      }
+      return parsed.getTime();
+    };
+
+    let createdAfterUnixMs: number | null = null;
+    let createdBeforeUnixMs: number | null = null;
+
+    if (searchCreatedFilterMode === "after") {
+      createdAfterUnixMs = normalizeDateTimeToUnixMs(searchCreatedAfterLocal);
+      if (createdAfterUnixMs === null) {
+        searching = false;
+        statusMessage = "Provide a valid Created After date and time.";
+        return;
+      }
+    } else if (searchCreatedFilterMode === "before") {
+      createdBeforeUnixMs = normalizeDateTimeToUnixMs(searchCreatedBeforeLocal);
+      if (createdBeforeUnixMs === null) {
+        searching = false;
+        statusMessage = "Provide a valid Created Before date and time.";
+        return;
+      }
+    } else if (searchCreatedFilterMode === "between") {
+      createdAfterUnixMs = normalizeDateTimeToUnixMs(searchCreatedAfterLocal);
+      createdBeforeUnixMs = normalizeDateTimeToUnixMs(searchCreatedBeforeLocal);
+      if (createdAfterUnixMs === null || createdBeforeUnixMs === null) {
+        searching = false;
+        statusMessage = "Provide both Created After and Created Before date and time.";
+        return;
+      }
+      if (createdAfterUnixMs > createdBeforeUnixMs) {
+        searching = false;
+        statusMessage = "Created After must be earlier than or equal to Created Before.";
+        return;
+      }
+    }
+
     try {
       searchResults = await invoke<FileRecord[]>("search_files", {
         pathQuery: searchPath,
         filenameQuery: searchFilename,
         tagQuery: searchTag,
         minRating: searchMinRating.trim() ? Number(searchMinRating) : null,
+        createdAfterUnixMs,
+        createdBeforeUnixMs,
         limit: 250
       });
 
@@ -1161,6 +1226,8 @@
           nameQuery: searchFilename,
           includeArchiveVirtual: searchIncludeArchiveVirtual,
           respectCombinedChildVisibility: searchRespectCombinedChildVisibility,
+          createdAfterUnixMs,
+          createdBeforeUnixMs,
           limit: 250
         });
       } else {
@@ -1180,6 +1247,9 @@
     searchFilename = "";
     searchTag = "";
     searchMinRating = "";
+    searchCreatedFilterMode = "any";
+    searchCreatedAfterLocal = "";
+    searchCreatedBeforeLocal = "";
     searchResults = [];
     searchContainerResults = [];
     searchIncludeContainers = true;
@@ -1567,6 +1637,35 @@
         bind:value={searchMinRating}
         disabled={searching || loading}
       />
+      <label class="stacked-label">
+        Created datetime filter
+        <select bind:value={searchCreatedFilterMode} disabled={searching || loading}>
+          <option value="any">Any</option>
+          <option value="after">After</option>
+          <option value="before">Before</option>
+          <option value="between">Between</option>
+        </select>
+      </label>
+      {#if searchCreatedFilterMode === "after" || searchCreatedFilterMode === "between"}
+        <label class="stacked-label">
+          Created After (local time)
+          <input
+            type="datetime-local"
+            bind:value={searchCreatedAfterLocal}
+            disabled={searching || loading}
+          />
+        </label>
+      {/if}
+      {#if searchCreatedFilterMode === "before" || searchCreatedFilterMode === "between"}
+        <label class="stacked-label">
+          Created Before (local time)
+          <input
+            type="datetime-local"
+            bind:value={searchCreatedBeforeLocal}
+            disabled={searching || loading}
+          />
+        </label>
+      {/if}
       <label class="checkbox-row">
         <input type="checkbox" bind:checked={searchIncludeContainers} disabled={searching || loading} />
         Include containers in search target
@@ -1606,6 +1705,7 @@
               <tr>
                 <th>ID</th>
                 <th>Name</th>
+                <th>Created</th>
                 <th>Size</th>
                 <th>Hash</th>
                 <th>Action</th>
@@ -1628,6 +1728,7 @@
                       </div>
                     </div>
                   </td>
+                  <td>{formatFileCreatedAt(file)}</td>
                   <td>{file.size}</td>
                   <td class="hash">{file.hash.slice(0, 16)}...</td>
                   <td>
@@ -1814,7 +1915,7 @@
             {/if}
             <p><strong>Name:</strong> {file.filename}</p>
             <p class="path">{file.path}</p>
-            <p><strong>Created:</strong> {file.created_at}</p>
+            <p><strong>Created:</strong> {formatFileCreatedAt(file)}</p>
             <p><strong>Rating:</strong> {file.rating ?? "-"}</p>
             <p><strong>Tags:</strong> {file.tags.length ? file.tags.join(", ") : "-"}</p>
             <div class="actions">
@@ -2251,6 +2352,7 @@
             <tr>
               <th>ID</th>
               <th>Name</th>
+              <th>Created</th>
               <th>Size</th>
               <th>Hash</th>
               <th>Action</th>
@@ -2273,6 +2375,7 @@
                       </div>
                     </div>
                 </td>
+                <td>{formatFileCreatedAt(file)}</td>
                 <td>{file.size}</td>
                 <td class="hash">{file.hash.slice(0, 16)}...</td>
                 <td>
@@ -2460,6 +2563,13 @@
     display: flex;
     align-items: center;
     gap: 0.45rem;
+    color: #334155;
+    font-size: 0.9rem;
+  }
+
+  .stacked-label {
+    display: grid;
+    gap: 0.35rem;
     color: #334155;
     font-size: 0.9rem;
   }

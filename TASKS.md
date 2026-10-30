@@ -13,13 +13,13 @@ Develop a Windows desktop application for registering, organizing, previewing, c
 
 ## Current status
 
-The project has a buildable desktop baseline with completed registration, persistence, classification search, container modeling, registration progress controls, image/video/archive previews, thumbnail maintenance, background thumbnail jobs, archive diagnostics, archive-derived virtual container hierarchy, combined-container UX and search semantics, and a persisted nested-archive traversal policy. Dedupe flow, classification schema evolution, scale hardening, release reliability, datetime filtering, archive video previews, and migration cleanup remain planned.
+The project has a buildable desktop baseline with completed registration, persistence, classification search, container modeling, registration progress controls, image/video/archive previews, thumbnail maintenance, background thumbnail jobs, archive diagnostics, archive-derived virtual container hierarchy, combined-container UX and search semantics, and a persisted nested-archive traversal policy. Dedupe flow, creation-datetime persistence/search criteria, network-storage registration baseline tuning, extension targeting, and stale-reference repair are completed. Remaining priorities are TB-scale performance hardening, large-library search and tag-discovery ergonomics, classification schema evolution, release reliability, archive video previews, and migration cleanup.
 
 ## Active task
 
-- Task: T018
-- Current step: T025 extension targeting is complete with recorded tool-dependent preview outcomes for `vg2` and `pdf` representative files.
-- Next step: Start T018 implementation for persisted creation datetime fields, timezone policy, and after or before or between search criteria.
+- Task: T014
+- Current step: Plan refreshed for TB-scale targets; begin scale-hardening implementation with registration write-path and query/index profiling first.
+- Next step: Implement T014 profiling and first optimization slice, then capture benchmark and query-plan evidence.
 - Waiting on: none
 - Required action: none
 
@@ -27,31 +27,38 @@ The project has a buildable desktop baseline with completed registration, persis
 
 This ordered list expresses the agreed execution order. Task IDs provide stable identity only; their numbering does not imply priority or sequence. Continue actionable active work first. Otherwise, select the first actionable item here, skipping work that is blocked or waiting on the user without silently reordering the plan.
 
-Planning date: 2026-09-01
+Planning date: 2026-10-30
 
-1. Phase 1 - T010 safe duplicate management
-  - Why now: duplicate handling is the largest remaining core product gap and already constrained by D001.
-  - Deliverables: candidate listing by hash and metadata, side-by-side preview and metadata comparison, explicit confirmation for move or delete actions, recoverable first-step delete or move target policy.
-  - Verification target: backend command tests for candidate grouping and action guards, plus frontend interaction checks for confirmation and error handling.
-2. Phase 2 - T018 creation datetime metadata and search
-  - Why next: improves search quality and helps disambiguate duplicate candidates with timeline context.
-  - Deliverables: persisted creation datetime fields, timezone and source-of-truth policy, after or before or between search filters.
-  - Verification target: regression tests for filter boundaries and timezone handling; UI confirmation for criteria behavior.
-3. Phase 3 - T019 archive video previews
-  - Why next: closes a current archive-preview coverage gap for mixed media archives.
-  - Deliverables: extracted-video detection, sampled representative frames, deterministic image-versus-video fallback rules aligned with traversal policy from T012.
-  - Verification target: backend tests for fallback ordering and skip reasons; user validation on mixed archive datasets.
-4. Phase 4 - T013 classification schema evolution
-  - Why next: unlocks richer metadata without unsafe schema churn.
+1. Phase 1 - T014 scale hardening (registration and search first)
+  - Why now: target datasets are extremely large (TB order and high file counts), and current bottlenecks are most impactful in registration and search paths.
+  - Deliverables:
+    - Profile and optimize registration write path for large runs (including transaction strategy and DB write batching while preserving cancellation and correctness behavior).
+    - Profile and tune high-frequency search/list queries with representative large-library datasets.
+    - Add or adjust indexes based on measured query plans and benchmarks.
+    - Record repeatable baseline and post-change benchmark evidence in repository scripts and TASKS verification logs.
+  - Verification target: repeatable cold/warm benchmark deltas, query-plan evidence, and green `cargo check`, `cargo test --lib`, `npm run check`.
+2. Phase 2 - T027 large-library search indexing and tag-discovery UX
+  - Why next: with large libraries, discoverability speed and precision (especially by tags) is a core workflow, not an optional enhancement.
+  - Deliverables:
+    - Improve tag search from single exact-match only into scalable workflows (exact/prefix/contains modes or equivalent indexed strategy).
+    - Add backend tag suggestion endpoint(s) and UI-assisted tag query input for large tag sets.
+    - Define and implement indexing strategy for file/container text search and tag lookup that remains deterministic and migration-safe.
+  - Verification target: regression tests for search semantics, benchmark snapshots on large datasets, and user validation of tag-search usability.
+3. Phase 3 - T013 classification schema evolution
+  - Why next: richer metadata editing should follow search/index groundwork so schema changes align with scalable query behavior.
   - Deliverables: multi-dimension ratings, tag normalization and suggestion support, migration-safe classification versioning.
   - Verification target: migration and backward-compatibility tests; UI checks for edit and bulk operations.
-5. Phase 5 - T014 scale hardening and T015 reliability
-  - Why paired: performance tuning and regression coverage should advance together to prevent silent regressions.
-  - Deliverables: query and index tuning, profiling baselines, expanded backend and frontend regression suite, Windows release checklist.
-  - Verification target: repeatable benchmark snapshots and green automated checks across frontend and Rust.
+4. Phase 4 - T019 archive video previews
+  - Why now-later: improves mixed-media archive usability, but lower urgency than scale and search constraints.
+  - Deliverables: extracted-video detection, sampled representative frames, deterministic image-versus-video fallback rules aligned with traversal policy from T012.
+  - Verification target: backend tests for fallback ordering and skip reasons; user validation on mixed archive datasets.
+5. Phase 5 - T015 testing and release reliability
+  - Why paired-later: reliability work should codify and protect the scale/search behavior added in Phases 1-4.
+  - Deliverables: expanded backend/frontend regression coverage, Windows packaging/upgrade checklist, release readiness verification matrix.
+  - Verification target: green automated checks and reproducible release checklist execution.
 6. Phase 6 - T021 migration cleanup and T023 configurable storage
-  - Why later: both tasks are important but lower priority than core user workflows and correctness gaps.
-  - Deliverables: temporary-migration cutover plan and cleanup, configurable app-data root with deterministic initialization or relocation behavior.
+  - Why later: both remain important but are lower priority than core TB-scale performance and search correctness.
+  - Deliverables: temporary-migration cutover and cleanup, configurable app-data root with deterministic initialization or relocation behavior.
   - Verification target: fresh-database initialization checks, migration-path checks, and user validation of custom storage-root behavior on Windows.
 
 Cross-phase execution rules:
@@ -60,6 +67,7 @@ Cross-phase execution rules:
 - Keep long-running file, archive, hash, and media processing off the interactive path.
 - Keep TASKS.md synchronized with each implementation milestone and verification run.
 - Record verification succinctly per milestone and avoid repeating unchanged command-pass entries.
+- Keep full-hash registration as the default correctness path per D007; faster optional modes must remain explicit opt-in and separately labeled.
 
 ## Tasks
 
@@ -401,9 +409,10 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
 - Status: pending
 - Objective: Keep registration, browsing, and search responsive for large media libraries.
 - Scope:
-  - Review indexes and tune common queries.
-  - Optimize incremental scans and consider watch-based updates.
-  - Define baselines and profiling checkpoints.
+  - Review indexes and tune common queries used by search, recent listings, and container navigation.
+  - Optimize registration throughput for high file-count and high total-size datasets while preserving correctness and cancellation behavior.
+  - Define baselines and profiling checkpoints with repeatable benchmark inputs.
+  - Evaluate and document staged follow-ups (for example, incremental scan policy or watch-based updates) without regressing default correctness.
 - Acceptance criteria:
   - The objective is implemented without violating project constraints.
   - Relevant configured checks pass, and user verification is recorded where required.
@@ -414,7 +423,7 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
 - Remaining:
   - All implementation and verification remain.
 - Notes:
-  - None.
+  - Current review indicates registration currently performs file and container writes in per-file autocommit flow, and search currently relies on broad `%...%` LIKE filters plus exact tag equality. These are priority profiling targets for this task.
 
 ### T015 - Improve testing and release reliability
 
@@ -477,7 +486,7 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
 
 ### T018 - Add creation datetime metadata and search
 
-- Status: pending
+- Status: completed
 - Objective: Persist and query creation datetimes for files and containers.
 - Scope:
   - Persist file creation datetime.
@@ -488,13 +497,37 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
   - The objective is implemented without violating project constraints.
   - Relevant configured checks pass, and user verification is recorded where required.
 - Implemented:
-  - None.
+  - Added persisted file source-creation fields in the backend schema:
+    - `files.source_created_unix_ms` (epoch milliseconds, UTC reference)
+    - `files.source_created_source` (`filesystem_created`, `filesystem_modified_fallback`, or `unknown`)
+  - Added persisted container source-creation field in the backend schema:
+    - `containers.source_created_unix_ms` (epoch milliseconds, UTC reference)
+  - Added backward-compatible schema migration checks in `init_database` so existing databases gain the new columns and indexes.
+  - Updated registration inserts to persist source creation metadata from filesystem metadata.
+  - Updated file-backed container upserts to propagate file source-creation timestamps into linked containers.
+  - Implemented image-folder container datetime derivation as the earliest available child image creation timestamp.
+  - Extended file and container search with optional created-datetime criteria using inclusive bounds:
+    - after: `created >= after`
+    - before: `created <= before`
+    - between: `created >= after` and `created <= before`
+  - Added Search UI controls for created-datetime filtering with modes `Any`, `After`, `Before`, and `Between`.
+  - Wired local datetime input parsing in the UI and passed normalized epoch-millisecond values to backend search commands.
+  - Added focused backend tests for file/container datetime boundary filters and image-folder datetime derivation.
 - Verification:
-  - Not run.
+  - `npm run check` passed (0 errors, 0 warnings).
+  - `cargo check` passed.
+  - `cargo test --lib` passed (17 passed, 0 failed), including:
+    - `search_files_applies_created_datetime_bounds_inclusive`
+    - `search_containers_applies_created_datetime_bounds_inclusive`
+    - `image_folder_container_uses_earliest_child_creation_datetime`
+  - User verification confirmed datetime filter UI and behavior works.
+  - User verification confirmed created datetime should represent filesystem file creation time rather than DB row creation, and UI updates now reflect this policy in Search and Recent Files.
 - Remaining:
-  - All implementation, policy decisions, and verification remain.
-- Notes:
   - None.
+- Notes:
+  - Timezone policy: UI datetime input is interpreted in local time and converted to epoch milliseconds before invoking backend search; persisted fields are epoch milliseconds and therefore timezone-neutral at rest.
+  - Source-of-truth policy for file creation datetime: prefer filesystem `created()`; fallback to filesystem `modified()` when creation time is unavailable; store `unknown` when neither is obtainable.
+  - Search filtering uses `source_created_unix_ms` when available and falls back to legacy row `created_at` timestamps for backward compatibility.
 
 ### T019 - Preview videos contained in archives
 
@@ -736,6 +769,27 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
   - The repair is explicit and user-triggered, not silently auto-run on startup or on every duplicate action.
   - Scope includes both stale file references (from external file deletion) and stale quarantine directory references (from external quarantine folder cleanup).
   - The frontend maintenance panel now exposes the same explicit repair action as a visible button and is wired to `repair_stale_file_references`.
+
+### T027 - Scale search indexing and tag-discovery workflows
+
+- Status: pending
+- Objective: Keep file and container search responsive and usable with very large libraries and large tag vocabularies.
+- Scope:
+  - Expand tag search behavior beyond single exact match where needed for practical discovery at scale.
+  - Add backend support for tag suggestion or completion flows suitable for large tag sets.
+  - Tune or extend indexing for text and tag lookups used by search entry points.
+  - Keep query semantics deterministic and migration-safe for existing databases.
+- Acceptance criteria:
+  - The objective is implemented without violating project constraints.
+  - Relevant configured checks pass, and user verification is recorded where required.
+- Implemented:
+  - None.
+- Verification:
+  - Not run.
+- Remaining:
+  - All implementation and verification remain.
+- Notes:
+  - This task is intentionally separated from T013 to deliver immediate search usability and latency improvements for large libraries before broader classification-schema expansion.
 
 ## Decisions
 

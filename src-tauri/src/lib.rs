@@ -121,6 +121,11 @@ struct RegistrationBenchmarkRecord {
     created_at: String,
 }
 
+struct FileSourceCreatedAt {
+    unix_ms: Option<i64>,
+    source: &'static str,
+}
+
 #[derive(Serialize)]
 struct FileRecord {
     id: i64,
@@ -129,6 +134,7 @@ struct FileRecord {
     hash: String,
     size: i64,
     created_at: String,
+    source_created_unix_ms: Option<i64>,
     thumbnail_path: Option<String>,
     thumbnail_data_url: Option<String>,
 }
@@ -147,6 +153,7 @@ struct DuplicateFileRecord {
     hash: String,
     size: i64,
     created_at: String,
+    source_created_unix_ms: Option<i64>,
     thumbnail_path: Option<String>,
     thumbnail_data_url: Option<String>,
     tags: Vec<String>,
@@ -509,6 +516,8 @@ fn init_database(app: tauri::AppHandle) -> Result<String, String> {
           size INTEGER NOT NULL,
           path TEXT NOT NULL UNIQUE,
           filename TEXT NOT NULL,
+                    source_created_unix_ms INTEGER,
+                    source_created_source TEXT NOT NULL DEFAULT 'unknown',
           created_at TEXT NOT NULL DEFAULT (datetime('now')),
           updated_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
@@ -533,6 +542,7 @@ fn init_database(app: tauri::AppHandle) -> Result<String, String> {
                     container_type TEXT NOT NULL,
                     display_name TEXT NOT NULL,
                     source_path TEXT NOT NULL,
+                    source_created_unix_ms INTEGER,
                     created_at TEXT NOT NULL DEFAULT (datetime('now')),
                     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
                 );
@@ -617,6 +627,7 @@ fn init_database(app: tauri::AppHandle) -> Result<String, String> {
     ensure_registration_benchmark_schema(&conn)?;
     ensure_archive_virtual_container_meta_schema(&conn)?;
     ensure_combined_container_meta_schema(&conn)?;
+    ensure_creation_datetime_schema(&conn)?;
 
     Ok("database ready".to_string())
 }
@@ -659,6 +670,66 @@ fn ensure_registration_benchmark_schema(conn: &Connection) -> Result<(), String>
         ",
     )
     .map_err(|e| format!("failed to create registration benchmark schema: {e}"))?;
+
+    Ok(())
+}
+
+fn ensure_creation_datetime_schema(conn: &Connection) -> Result<(), String> {
+    let mut file_columns = HashSet::new();
+    let mut file_stmt = conn
+        .prepare("PRAGMA table_info(files)")
+        .map_err(|e| format!("failed to inspect files table columns: {e}"))?;
+    let file_rows = file_stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("failed to read files table columns: {e}"))?;
+    for row in file_rows {
+        file_columns.insert(row.map_err(|e| format!("failed to map files column: {e}"))?);
+    }
+
+    if !file_columns.contains("source_created_unix_ms") {
+        conn.execute("ALTER TABLE files ADD COLUMN source_created_unix_ms INTEGER", [])
+            .map_err(|e| format!("failed to add source_created_unix_ms to files: {e}"))?;
+    }
+
+    if !file_columns.contains("source_created_source") {
+        conn.execute(
+            "ALTER TABLE files ADD COLUMN source_created_source TEXT NOT NULL DEFAULT 'unknown'",
+            [],
+        )
+        .map_err(|e| format!("failed to add source_created_source to files: {e}"))?;
+    }
+
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_files_source_created_unix_ms ON files(source_created_unix_ms)",
+        [],
+    )
+    .map_err(|e| format!("failed to create files source datetime index: {e}"))?;
+
+    let mut container_columns = HashSet::new();
+    let mut container_stmt = conn
+        .prepare("PRAGMA table_info(containers)")
+        .map_err(|e| format!("failed to inspect containers table columns: {e}"))?;
+    let container_rows = container_stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("failed to read containers table columns: {e}"))?;
+    for row in container_rows {
+        container_columns
+            .insert(row.map_err(|e| format!("failed to map containers column: {e}"))?);
+    }
+
+    if !container_columns.contains("source_created_unix_ms") {
+        conn.execute(
+            "ALTER TABLE containers ADD COLUMN source_created_unix_ms INTEGER",
+            [],
+        )
+        .map_err(|e| format!("failed to add source_created_unix_ms to containers: {e}"))?;
+    }
+
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_containers_source_created_unix_ms ON containers(source_created_unix_ms)",
+        [],
+    )
+    .map_err(|e| format!("failed to create containers source datetime index: {e}"))?;
 
     Ok(())
 }
@@ -2489,6 +2560,13 @@ fn upsert_file_container(
     source_path: &str,
 ) -> Result<ContainerUpsertOutcome, String> {
     let container_type = detect_container_type(filename);
+    let source_created_unix_ms = conn
+        .query_row(
+            "SELECT source_created_unix_ms FROM files WHERE id = ?",
+            [file_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .unwrap_or(None);
 
     let linked_container_id = conn
         .query_row(
@@ -2502,10 +2580,16 @@ fn upsert_file_container(
         conn.execute(
             "
             UPDATE containers
-            SET container_type = ?, display_name = ?, source_path = ?, updated_at = datetime('now')
+            SET container_type = ?, display_name = ?, source_path = ?, source_created_unix_ms = ?, updated_at = datetime('now')
             WHERE id = ?
             ",
-            params![container_type, filename, source_path, container_id],
+            params![
+                container_type,
+                filename,
+                source_path,
+                source_created_unix_ms,
+                container_id
+            ],
         )
         .map_err(|e| format!("failed to update container {container_id}: {e}"))?;
 
@@ -2517,10 +2601,10 @@ fn upsert_file_container(
 
     conn.execute(
         "
-        INSERT INTO containers(container_type, display_name, source_path)
-        VALUES (?, ?, ?)
+        INSERT INTO containers(container_type, display_name, source_path, source_created_unix_ms)
+        VALUES (?, ?, ?, ?)
         ",
-        params![container_type, filename, source_path],
+        params![container_type, filename, source_path, source_created_unix_ms],
     )
     .map_err(|e| format!("failed to insert container: {e}"))?;
 
@@ -2542,6 +2626,7 @@ fn upsert_group_container(
     container_type: &str,
     source_path: &str,
     display_name: &str,
+    source_created_unix_ms: Option<i64>,
 ) -> Result<(i64, bool), String> {
     let existing_id = conn
         .query_row(
@@ -2555,10 +2640,10 @@ fn upsert_group_container(
         conn.execute(
             "
             UPDATE containers
-            SET display_name = ?, updated_at = datetime('now')
+            SET display_name = ?, source_created_unix_ms = ?, updated_at = datetime('now')
             WHERE id = ?
             ",
-            params![display_name, id],
+            params![display_name, source_created_unix_ms, id],
         )
         .map_err(|e| format!("failed to update group container {id}: {e}"))?;
         return Ok((id, false));
@@ -2566,10 +2651,10 @@ fn upsert_group_container(
 
     conn.execute(
         "
-        INSERT INTO containers(container_type, display_name, source_path)
-        VALUES (?, ?, ?)
+        INSERT INTO containers(container_type, display_name, source_path, source_created_unix_ms)
+        VALUES (?, ?, ?, ?)
         ",
-        params![container_type, display_name, source_path],
+        params![container_type, display_name, source_path, source_created_unix_ms],
     )
     .map_err(|e| format!("failed to insert group container: {e}"))?;
 
@@ -2706,7 +2791,7 @@ fn rebuild_image_group_containers(conn: &Connection, folder_path: &str) -> Resul
     let mut stmt = conn
         .prepare(
             "
-            SELECT c.id, f.path
+                        SELECT c.id, f.path, COALESCE(f.source_created_unix_ms, CAST(strftime('%s', f.created_at) AS INTEGER) * 1000)
             FROM containers c
             INNER JOIN file_containers fc ON fc.container_id = c.id
             INNER JOIN files f ON f.id = fc.file_id
@@ -2718,18 +2803,25 @@ fn rebuild_image_group_containers(conn: &Connection, folder_path: &str) -> Resul
 
     let prefix = format!("{}%", folder_path);
     let rows = stmt
-        .query_map([prefix], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+        .query_map([prefix], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })
         .map_err(|e| format!("failed to query image containers: {e}"))?;
 
-    let mut image_children_by_dir: HashMap<PathBuf, Vec<i64>> = HashMap::new();
+    let mut image_children_by_dir: HashMap<PathBuf, Vec<(i64, Option<i64>)>> = HashMap::new();
     for row in rows {
-        let (child_id, file_path) = row.map_err(|e| format!("failed to map image row: {e}"))?;
+        let (child_id, file_path, source_created_unix_ms) =
+            row.map_err(|e| format!("failed to map image row: {e}"))?;
         let p = Path::new(&file_path);
         if let Some(parent) = p.parent() {
             image_children_by_dir
                 .entry(parent.to_path_buf())
                 .or_default()
-                .push(child_id);
+                .push((child_id, source_created_unix_ms));
         }
     }
 
@@ -2798,8 +2890,8 @@ fn rebuild_image_group_containers(conn: &Connection, folder_path: &str) -> Resul
 
     let mut managed_group_container_ids: HashSet<i64> = HashSet::new();
 
-    for (dir, child_ids) in image_children_by_dir {
-        if child_ids.is_empty() {
+    for (dir, child_entries) in image_children_by_dir {
+        if child_entries.is_empty() {
             continue;
         }
 
@@ -2816,6 +2908,15 @@ fn rebuild_image_group_containers(conn: &Connection, folder_path: &str) -> Resul
             "virtual_group"
         };
 
+        let child_ids: Vec<i64> = child_entries.iter().map(|(child_id, _)| *child_id).collect();
+        let image_folder_source_created_unix_ms =
+            child_entries.iter().filter_map(|(_, source)| *source).min();
+        let group_source_created_unix_ms = if group_type == "image_folder" {
+            image_folder_source_created_unix_ms
+        } else {
+            None
+        };
+
         let source_path = dir.to_string_lossy().to_string();
         let display_name = dir
             .file_name()
@@ -2823,7 +2924,13 @@ fn rebuild_image_group_containers(conn: &Connection, folder_path: &str) -> Resul
             .map(|v| v.to_string())
             .unwrap_or_else(|| source_path.clone());
 
-        let (group_container_id, was_created) = upsert_group_container(conn, group_type, &source_path, &display_name)?;
+        let (group_container_id, was_created) = upsert_group_container(
+            conn,
+            group_type,
+            &source_path,
+            &display_name,
+            group_source_created_unix_ms,
+        )?;
         managed_group_container_ids.insert(group_container_id);
         if was_created {
             created += 1;
@@ -3018,6 +3125,36 @@ where
 
 fn elapsed_ms(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn system_time_to_unix_ms(value: std::time::SystemTime) -> Option<i64> {
+    let duration = value.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(duration.as_millis()).ok()
+}
+
+fn detect_file_source_created_at(metadata: &std::fs::Metadata) -> FileSourceCreatedAt {
+    if let Ok(created) = metadata.created() {
+        if let Some(unix_ms) = system_time_to_unix_ms(created) {
+            return FileSourceCreatedAt {
+                unix_ms: Some(unix_ms),
+                source: "filesystem_created",
+            };
+        }
+    }
+
+    if let Ok(modified) = metadata.modified() {
+        if let Some(unix_ms) = system_time_to_unix_ms(modified) {
+            return FileSourceCreatedAt {
+                unix_ms: Some(unix_ms),
+                source: "filesystem_modified_fallback",
+            };
+        }
+    }
+
+    FileSourceCreatedAt {
+        unix_ms: None,
+        source: "unknown",
+    }
 }
 
 fn to_i64_saturated(value: u64) -> i64 {
@@ -3244,6 +3381,7 @@ fn register_folder_blocking(
 
         let size_u64 = metadata.len();
         let current_file_path = file_path.to_string_lossy().to_string();
+        let source_created = detect_file_source_created_at(&metadata);
 
         emit_register_progress(
             app,
@@ -3388,10 +3526,17 @@ fn register_folder_blocking(
         let inserted = conn
             .execute(
                 "
-                INSERT OR IGNORE INTO files (hash, size, path, filename)
-                VALUES (?, ?, ?, ?)
+                INSERT OR IGNORE INTO files (hash, size, path, filename, source_created_unix_ms, source_created_source)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ",
-                params![hash, size_i64, path_text, filename],
+                params![
+                    hash,
+                    size_i64,
+                    path_text,
+                    filename,
+                    source_created.unix_ms,
+                    source_created.source
+                ],
             )
             .map_err(|e| format!("failed to insert file: {e}"))?;
 
@@ -4090,7 +4235,7 @@ fn list_recent_files(app: tauri::AppHandle, limit: Option<u32>) -> Result<Vec<Fi
     let mut stmt = conn
         .prepare(
             "
-            SELECT f.id, f.path, f.filename, f.hash, f.size, f.created_at, t.thumbnail_path
+            SELECT f.id, f.path, f.filename, f.hash, f.size, f.created_at, f.source_created_unix_ms, t.thumbnail_path
             FROM files f
             LEFT JOIN thumbnails t ON t.file_id = f.id
             ORDER BY f.updated_at DESC, f.id DESC
@@ -4108,9 +4253,10 @@ fn list_recent_files(app: tauri::AppHandle, limit: Option<u32>) -> Result<Vec<Fi
                 hash: row.get(3)?,
                 size: row.get(4)?,
                 created_at: row.get(5)?,
-                thumbnail_path: row.get(6)?,
+                source_created_unix_ms: row.get(6)?,
+                thumbnail_path: row.get(7)?,
                 thumbnail_data_url: row
-                    .get::<_, Option<String>>(6)?
+                    .get::<_, Option<String>>(7)?
                     .and_then(|p| thumbnail_data_url_from_path(&p)),
             })
         })
@@ -4123,16 +4269,16 @@ fn list_recent_files(app: tauri::AppHandle, limit: Option<u32>) -> Result<Vec<Fi
     Ok(out)
 }
 
-#[tauri::command]
-fn search_files(
-    app: tauri::AppHandle,
+fn search_files_for_connection(
+    conn: &Connection,
     path_query: Option<String>,
     filename_query: Option<String>,
     tag_query: Option<String>,
     min_rating: Option<i64>,
+    created_after_unix_ms: Option<i64>,
+    created_before_unix_ms: Option<i64>,
     limit: Option<u32>,
 ) -> Result<Vec<FileRecord>, String> {
-    let conn = open_db(&app)?;
     let cap = limit.unwrap_or(100).min(500);
 
     let path_pattern = path_query
@@ -4150,7 +4296,7 @@ fn search_files(
     let mut stmt = conn
         .prepare(
             "
-                        SELECT f.id, f.path, f.filename, f.hash, f.size, f.created_at, t.thumbnail_path
+                        SELECT f.id, f.path, f.filename, f.hash, f.size, f.created_at, f.source_created_unix_ms, t.thumbnail_path
                         FROM files f
                         LEFT JOIN file_ratings fr ON fr.file_id = f.id
                         LEFT JOIN thumbnails t ON t.file_id = f.id
@@ -4166,14 +4312,28 @@ fn search_files(
                                 )
                             )
                             AND (?4 IS NULL OR fr.rating >= ?4)
+                            AND (
+                                ?5 IS NULL OR COALESCE(f.source_created_unix_ms, CAST(strftime('%s', f.created_at) AS INTEGER) * 1000) >= ?5
+                            )
+                            AND (
+                                ?6 IS NULL OR COALESCE(f.source_created_unix_ms, CAST(strftime('%s', f.created_at) AS INTEGER) * 1000) <= ?6
+                            )
                         ORDER BY f.updated_at DESC, f.id DESC
-                        LIMIT ?5
+                        LIMIT ?7
             ",
         )
         .map_err(|e| format!("failed to prepare search query: {e}"))?;
 
     let rows = stmt
-                .query_map(params![path_pattern, filename_pattern, tag_value, min_rating, cap], |row| {
+                .query_map(params![
+            path_pattern,
+            filename_pattern,
+            tag_value,
+            min_rating,
+            created_after_unix_ms,
+            created_before_unix_ms,
+            cap
+        ], |row| {
             Ok(FileRecord {
                 id: row.get(0)?,
                 path: row.get(1)?,
@@ -4181,9 +4341,10 @@ fn search_files(
                 hash: row.get(3)?,
                 size: row.get(4)?,
                 created_at: row.get(5)?,
-                thumbnail_path: row.get(6)?,
+                source_created_unix_ms: row.get(6)?,
+                thumbnail_path: row.get(7)?,
                 thumbnail_data_url: row
-                    .get::<_, Option<String>>(6)?
+                    .get::<_, Option<String>>(7)?
                     .and_then(|p| thumbnail_data_url_from_path(&p)),
             })
         })
@@ -4194,6 +4355,30 @@ fn search_files(
         out.push(row.map_err(|e| format!("failed to map search row: {e}"))?);
     }
     Ok(out)
+}
+
+#[tauri::command]
+fn search_files(
+    app: tauri::AppHandle,
+    path_query: Option<String>,
+    filename_query: Option<String>,
+    tag_query: Option<String>,
+    min_rating: Option<i64>,
+    created_after_unix_ms: Option<i64>,
+    created_before_unix_ms: Option<i64>,
+    limit: Option<u32>,
+) -> Result<Vec<FileRecord>, String> {
+    let conn = open_db(&app)?;
+    search_files_for_connection(
+        &conn,
+        path_query,
+        filename_query,
+        tag_query,
+        min_rating,
+        created_after_unix_ms,
+        created_before_unix_ms,
+        limit,
+    )
 }
 
 fn list_duplicate_groups_for_connection(
@@ -4240,6 +4425,7 @@ fn list_duplicate_groups_for_connection(
                     f.hash,
                     f.size,
                     f.created_at,
+                    f.source_created_unix_ms,
                     t.thumbnail_path,
                     fr.rating,
                     COALESCE((
@@ -4264,8 +4450,8 @@ fn list_duplicate_groups_for_connection(
 
         let file_rows = file_stmt
             .query_map(params![hash, size, file_cap], |row| {
-                let thumbnail_path: Option<String> = row.get(6)?;
-                let tags_csv: String = row.get(8)?;
+                let thumbnail_path: Option<String> = row.get(7)?;
+                let tags_csv: String = row.get(9)?;
                 Ok(DuplicateFileRecord {
                     id: row.get(0)?,
                     path: row.get(1)?,
@@ -4273,12 +4459,13 @@ fn list_duplicate_groups_for_connection(
                     hash: row.get(3)?,
                     size: row.get(4)?,
                     created_at: row.get(5)?,
+                    source_created_unix_ms: row.get(6)?,
                     thumbnail_path: thumbnail_path.clone(),
                     thumbnail_data_url: thumbnail_path
                         .as_deref()
                         .and_then(thumbnail_data_url_from_path),
                     tags: split_tags_csv(&tags_csv),
-                    rating: row.get(7)?,
+                    rating: row.get(8)?,
                 })
             })
             .map_err(|e| format!("failed to query duplicate files for hash group: {e}"))?;
@@ -4693,16 +4880,16 @@ fn purge_all_quarantined_duplicates(app: tauri::AppHandle) -> Result<BulkPurgeRe
     })
 }
 
-#[tauri::command]
-fn search_containers(
-    app: tauri::AppHandle,
+fn search_containers_for_connection(
+    conn: &Connection,
     path_query: Option<String>,
     name_query: Option<String>,
     include_archive_virtual: Option<bool>,
     respect_combined_child_visibility: Option<bool>,
+    created_after_unix_ms: Option<i64>,
+    created_before_unix_ms: Option<i64>,
     limit: Option<u32>,
 ) -> Result<Vec<ContainerRecord>, String> {
-    let conn = open_db(&app)?;
     let cap = limit.unwrap_or(100).min(500);
     let include_virtual = include_archive_virtual.unwrap_or(true);
     let respect_child_visibility = respect_combined_child_visibility.unwrap_or(true);
@@ -4741,6 +4928,12 @@ fn search_containers(
               AND (?2 IS NULL OR c.display_name LIKE ?2)
               AND (?3 = 1 OR c.container_type != 'archive_virtual')
               AND (
+                  ?5 IS NULL OR COALESCE(c.source_created_unix_ms, CAST(strftime('%s', c.created_at) AS INTEGER) * 1000) >= ?5
+              )
+              AND (
+                  ?6 IS NULL OR COALESCE(c.source_created_unix_ms, CAST(strftime('%s', c.created_at) AS INTEGER) * 1000) <= ?6
+              )
+              AND (
                   ?4 = 0 OR NOT EXISTS (
                       SELECT 1
                       FROM container_children cc_hidden
@@ -4752,7 +4945,7 @@ fn search_containers(
                   )
               )
             ORDER BY c.updated_at DESC, c.id DESC
-            LIMIT ?5
+                        LIMIT ?7
             ",
         )
         .map_err(|e| format!("failed to prepare container search query: {e}"))?;
@@ -4764,6 +4957,8 @@ fn search_containers(
                 name_pattern,
                 include_virtual,
                 respect_child_visibility,
+                created_after_unix_ms,
+                created_before_unix_ms,
                 cap
             ],
             |row| {
@@ -4785,6 +4980,30 @@ fn search_containers(
         out.push(row.map_err(|e| format!("failed to map container search row: {e}"))?);
     }
     Ok(out)
+}
+
+#[tauri::command]
+fn search_containers(
+    app: tauri::AppHandle,
+    path_query: Option<String>,
+    name_query: Option<String>,
+    include_archive_virtual: Option<bool>,
+    respect_combined_child_visibility: Option<bool>,
+    created_after_unix_ms: Option<i64>,
+    created_before_unix_ms: Option<i64>,
+    limit: Option<u32>,
+) -> Result<Vec<ContainerRecord>, String> {
+    let conn = open_db(&app)?;
+    search_containers_for_connection(
+        &conn,
+        path_query,
+        name_query,
+        include_archive_virtual,
+        respect_combined_child_visibility,
+        created_after_unix_ms,
+        created_before_unix_ms,
+        limit,
+    )
 }
 
 #[tauri::command]
@@ -5424,6 +5643,8 @@ mod tests {
         normalize_extension_from_path,
         path_is_quarantine_path, repair_stale_file_references_for_connection,
         record_registration_benchmark_run,
+        rebuild_image_group_containers, search_containers_for_connection,
+        search_files_for_connection,
         scan_archive_extracted_images, split_tags_csv,
         set_archive_traversal_depth_for_connection, unique_destination_path,
         update_file_record_and_container_for_move, upsert_file_container,
@@ -5448,6 +5669,8 @@ mod tests {
               size INTEGER NOT NULL,
               path TEXT NOT NULL UNIQUE,
               filename TEXT NOT NULL,
+                            source_created_unix_ms INTEGER,
+                            source_created_source TEXT NOT NULL DEFAULT 'unknown',
               created_at TEXT NOT NULL DEFAULT (datetime('now')),
               updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
@@ -5487,6 +5710,8 @@ mod tests {
               size INTEGER NOT NULL,
               path TEXT NOT NULL UNIQUE,
               filename TEXT NOT NULL,
+                            source_created_unix_ms INTEGER,
+                            source_created_source TEXT NOT NULL DEFAULT 'unknown',
               created_at TEXT NOT NULL DEFAULT (datetime('now')),
               updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
@@ -5495,6 +5720,7 @@ mod tests {
               container_type TEXT NOT NULL,
               display_name TEXT NOT NULL,
               source_path TEXT NOT NULL,
+                            source_created_unix_ms INTEGER,
               created_at TEXT NOT NULL DEFAULT (datetime('now')),
               updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
@@ -5506,6 +5732,68 @@ mod tests {
         )
         .expect("file and container schema should be creatable");
     }
+
+        fn create_search_schema(conn: &Connection) {
+                conn.execute_batch(
+                        "
+                        CREATE TABLE files (
+                            id INTEGER PRIMARY KEY,
+                            hash TEXT NOT NULL,
+                            size INTEGER NOT NULL,
+                            path TEXT NOT NULL UNIQUE,
+                            filename TEXT NOT NULL,
+                            source_created_unix_ms INTEGER,
+                            source_created_source TEXT NOT NULL DEFAULT 'unknown',
+                            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                        );
+                        CREATE TABLE thumbnails (
+                            file_id INTEGER PRIMARY KEY,
+                            thumbnail_path TEXT NOT NULL,
+                            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                        );
+                        CREATE TABLE file_ratings (
+                            file_id INTEGER PRIMARY KEY,
+                            rating INTEGER NOT NULL,
+                            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                        );
+                        CREATE TABLE tags (
+                            id INTEGER PRIMARY KEY,
+                            name TEXT NOT NULL UNIQUE,
+                            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                        );
+                        CREATE TABLE file_tags (
+                            file_id INTEGER NOT NULL,
+                            tag_id INTEGER NOT NULL,
+                            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                            PRIMARY KEY (file_id, tag_id)
+                        );
+                        CREATE TABLE containers (
+                            id INTEGER PRIMARY KEY,
+                            container_type TEXT NOT NULL,
+                            display_name TEXT NOT NULL,
+                            source_path TEXT NOT NULL,
+                            source_created_unix_ms INTEGER,
+                            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                        );
+                        CREATE TABLE container_children (
+                            parent_container_id INTEGER NOT NULL,
+                            child_container_id INTEGER NOT NULL,
+                            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                            PRIMARY KEY (parent_container_id, child_container_id)
+                        );
+                        CREATE TABLE combined_container_meta (
+                            container_id INTEGER PRIMARY KEY,
+                            include_children_in_search INTEGER NOT NULL DEFAULT 1,
+                            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                        );
+                        ",
+                )
+                .expect("search schema should be creatable");
+        }
 
     #[test]
     fn scan_archive_images_detects_nested_variants() {
@@ -5631,6 +5919,173 @@ mod tests {
 
         set_archive_traversal_depth_for_connection(&conn, 0).unwrap();
         assert_eq!(archive_traversal_depth_for_connection(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn search_files_applies_created_datetime_bounds_inclusive() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_search_schema(&conn);
+
+        conn.execute_batch(
+            "
+            INSERT INTO files(id, hash, size, path, filename, source_created_unix_ms, updated_at) VALUES
+              (1, 'h1', 1, 'C:/media/a.jpg', 'a.jpg', 1_000, '2026-09-01 10:00:00'),
+              (2, 'h2', 1, 'C:/media/b.jpg', 'b.jpg', 2_000, '2026-09-01 10:00:00'),
+              (3, 'h3', 1, 'C:/media/c.jpg', 'c.jpg', 3_000, '2026-09-01 10:00:00');
+            ",
+        )
+        .expect("file rows should insert");
+
+        let after = search_files_for_connection(
+            &conn,
+            None,
+            None,
+            None,
+            None,
+            Some(2_000),
+            None,
+            Some(20),
+        )
+        .expect("after query should succeed");
+        assert_eq!(after.len(), 2);
+        assert!(after.iter().any(|f| f.id == 2));
+        assert!(after.iter().any(|f| f.id == 3));
+
+        let before = search_files_for_connection(
+            &conn,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(2_000),
+            Some(20),
+        )
+        .expect("before query should succeed");
+        assert_eq!(before.len(), 2);
+        assert!(before.iter().any(|f| f.id == 1));
+        assert!(before.iter().any(|f| f.id == 2));
+
+        let between = search_files_for_connection(
+            &conn,
+            None,
+            None,
+            None,
+            None,
+            Some(2_000),
+            Some(2_000),
+            Some(20),
+        )
+        .expect("between query should succeed");
+        assert_eq!(between.len(), 1);
+        assert_eq!(between[0].id, 2);
+    }
+
+    #[test]
+    fn search_containers_applies_created_datetime_bounds_inclusive() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_search_schema(&conn);
+
+        conn.execute_batch(
+            "
+            INSERT INTO containers(id, container_type, display_name, source_path, source_created_unix_ms, updated_at) VALUES
+              (1, 'image', 'a.jpg', 'C:/media/a.jpg', 1_000, '2026-09-01 10:00:00'),
+              (2, 'image', 'b.jpg', 'C:/media/b.jpg', 2_000, '2026-09-01 10:00:00'),
+              (3, 'image', 'c.jpg', 'C:/media/c.jpg', 3_000, '2026-09-01 10:00:00');
+            ",
+        )
+        .expect("container rows should insert");
+
+        let after = search_containers_for_connection(
+            &conn,
+            None,
+            None,
+            Some(true),
+            Some(true),
+            Some(2_000),
+            None,
+            Some(20),
+        )
+        .expect("after container query should succeed");
+        assert_eq!(after.len(), 2);
+        assert!(after.iter().any(|c| c.id == 2));
+        assert!(after.iter().any(|c| c.id == 3));
+
+        let between = search_containers_for_connection(
+            &conn,
+            None,
+            None,
+            Some(true),
+            Some(true),
+            Some(2_000),
+            Some(2_000),
+            Some(20),
+        )
+        .expect("between container query should succeed");
+        assert_eq!(between.len(), 1);
+        assert_eq!(between[0].id, 2);
+    }
+
+    #[test]
+    fn image_folder_container_uses_earliest_child_creation_datetime() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_file_and_container_schema(&conn);
+        conn.execute_batch(
+            "
+            CREATE TABLE container_children (
+              parent_container_id INTEGER NOT NULL,
+              child_container_id INTEGER NOT NULL,
+              created_at TEXT NOT NULL DEFAULT (datetime('now')),
+              PRIMARY KEY (parent_container_id, child_container_id)
+            );
+            ",
+        )
+        .expect("container_children table should be creatable");
+
+        let base = std::env::temp_dir().join(format!(
+            "thumbscontainer_group_created_at_{}",
+            std::process::id()
+        ));
+        if base.exists() {
+            let _ = fs::remove_dir_all(&base);
+        }
+        fs::create_dir_all(&base).expect("failed to create test temp dir");
+
+        let first = base.join("a.jpg");
+        let second = base.join("b.jpg");
+        create_file(&first);
+        create_file(&second);
+
+        conn.execute(
+            "INSERT INTO files(id, hash, size, path, filename, source_created_unix_ms) VALUES (1, 'h1', 1, ?, 'a.jpg', 5_000)",
+            [first.to_string_lossy().as_ref()],
+        )
+        .expect("first file row should insert");
+        conn.execute(
+            "INSERT INTO files(id, hash, size, path, filename, source_created_unix_ms) VALUES (2, 'h2', 1, ?, 'b.jpg', 3_000)",
+            [second.to_string_lossy().as_ref()],
+        )
+        .expect("second file row should insert");
+
+        upsert_file_container(&conn, 1, "a.jpg", first.to_string_lossy().as_ref())
+            .expect("first container upsert should succeed");
+        upsert_file_container(&conn, 2, "b.jpg", second.to_string_lossy().as_ref())
+            .expect("second container upsert should succeed");
+
+        let rebuilt = rebuild_image_group_containers(&conn, base.to_string_lossy().as_ref())
+            .expect("group rebuild should succeed");
+        assert_eq!(rebuilt.created, 1);
+
+        let group_source_created: Option<i64> = conn
+            .query_row(
+                "SELECT source_created_unix_ms FROM containers WHERE container_type = 'image_folder' LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("image folder container should be queryable");
+        assert_eq!(group_source_created, Some(3_000));
+
+        fs::remove_dir_all(&base).expect("failed to clean up test temp dir");
     }
 
     #[test]
