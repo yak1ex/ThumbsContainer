@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, params_from_iter, types::Value, Connection};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -523,6 +523,7 @@ fn init_database(app: tauri::AppHandle) -> Result<String, String> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_files_hash_size ON files(hash, size);
+        CREATE INDEX IF NOT EXISTS idx_files_updated_at ON files(updated_at, id);
 
                 CREATE TABLE IF NOT EXISTS duplicate_quarantine_history (
                     id INTEGER PRIMARY KEY,
@@ -3307,7 +3308,11 @@ fn register_folder_blocking(
         return Err("folder_path does not exist or is not a directory".to_string());
     }
 
-    let conn = open_db(app)?;
+    let mut conn = open_db(app)?;
+    let mut tx = conn
+        .transaction()
+        .map_err(|e| format!("failed to start registration transaction: {e}"))?;
+    let mut batch_count: usize = 0;
 
     let discovery_started = Instant::now();
     let (file_entries, total_files) =
@@ -3448,10 +3453,10 @@ fn register_folder_blocking(
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| path_text.clone());
 
-        let moved_file_id = find_moved_file_candidate(&conn, &hash, size_i64, &path_text)?;
+        let moved_file_id = find_moved_file_candidate(&tx, &hash, size_i64, &path_text)?;
 
         if let Some(moved_file_id) = moved_file_id {
-            conn.execute(
+            tx.execute(
                 "
                 UPDATE files
                 SET path = ?, filename = ?, updated_at = datetime('now')
@@ -3462,7 +3467,7 @@ fn register_folder_blocking(
             .map_err(|e| format!("failed to update moved file path for id {moved_file_id}: {e}"))?;
 
             result.updated_paths += 1;
-            let outcome = upsert_file_container(&conn, moved_file_id, &filename, &path_text)?;
+            let outcome = upsert_file_container(&tx, moved_file_id, &filename, &path_text)?;
             if outcome.created {
                 result.created_containers += 1;
             } else {
@@ -3473,10 +3478,10 @@ fn register_folder_blocking(
                 if kind == "video" {
                     let slots = generate_video_thumbnail_set(app, &path_text, &hash, size_i64, 16)?;
                     for (slot_index, thumb_path) in &slots {
-                        let _ = upsert_container_thumbnail(&conn, outcome.container_id, *slot_index, thumb_path)?;
+                        let _ = upsert_container_thumbnail(&tx, outcome.container_id, *slot_index, thumb_path)?;
                     }
                     if let Some((_, primary)) = slots.first() {
-                        if upsert_thumbnail(&conn, moved_file_id, primary)? {
+                        if upsert_thumbnail(&tx, moved_file_id, primary)? {
                             result.updated_thumbnails += 1;
                         } else {
                             result.created_thumbnails += 1;
@@ -3485,20 +3490,20 @@ fn register_folder_blocking(
                 } else if let Some(thumbnail_path) =
                     generate_thumbnail_for_file(app, &path_text, &hash, size_i64, kind)?
                 {
-                    if upsert_thumbnail(&conn, moved_file_id, &thumbnail_path)? {
+                    if upsert_thumbnail(&tx, moved_file_id, &thumbnail_path)? {
                         result.updated_thumbnails += 1;
                     } else {
                         result.created_thumbnails += 1;
                     }
-                    let _ = upsert_container_thumbnail(&conn, outcome.container_id, 0, &thumbnail_path)?;
+                    let _ = upsert_container_thumbnail(&tx, outcome.container_id, 0, &thumbnail_path)?;
                 }
             } else if detect_container_type(&filename) == "archive" {
                 let (slots, _) = generate_archive_thumbnail_set(app, &path_text, &hash, size_i64, 16)?;
                 for (slot_index, thumb_path) in &slots {
-                    let _ = upsert_container_thumbnail(&conn, outcome.container_id, *slot_index, thumb_path)?;
+                    let _ = upsert_container_thumbnail(&tx, outcome.container_id, *slot_index, thumb_path)?;
                 }
                 if let Some((_, primary)) = slots.first() {
-                    if upsert_thumbnail(&conn, moved_file_id, primary)? {
+                    if upsert_thumbnail(&tx, moved_file_id, primary)? {
                         result.updated_thumbnails += 1;
                     } else {
                         result.created_thumbnails += 1;
@@ -3507,7 +3512,7 @@ fn register_folder_blocking(
 
                 if let Err(err) = rebuild_archive_virtual_hierarchy(
                     app,
-                    &conn,
+                    &tx,
                     outcome.container_id,
                     &path_text,
                     &hash,
@@ -3520,10 +3525,19 @@ fn register_folder_blocking(
                 }
             }
 
+            batch_count = batch_count.saturating_add(1);
+            if batch_count >= 64 {
+                tx.commit()
+                    .map_err(|e| format!("failed to commit registration batch: {e}"))?;
+                tx = conn
+                    .transaction()
+                    .map_err(|e| format!("failed to start registration transaction: {e}"))?;
+                batch_count = 0;
+            }
             continue;
         }
 
-        let inserted = conn
+        let inserted = tx
             .execute(
                 "
                 INSERT OR IGNORE INTO files (hash, size, path, filename, source_created_unix_ms, source_created_source)
@@ -3543,12 +3557,8 @@ fn register_folder_blocking(
         if inserted > 0 {
             result.inserted_files += 1;
 
-            let inserted_file_id = conn
-                .query_row("SELECT id FROM files WHERE path = ?", [path_text.as_str()], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .map_err(|e| format!("failed to resolve inserted file id: {e}"))?;
-            let outcome = upsert_file_container(&conn, inserted_file_id, &filename, &path_text)?;
+            let inserted_file_id = tx.last_insert_rowid();
+            let outcome = upsert_file_container(&tx, inserted_file_id, &filename, &path_text)?;
             if outcome.created {
                 result.created_containers += 1;
             } else {
@@ -3559,10 +3569,10 @@ fn register_folder_blocking(
                 if kind == "video" {
                     let slots = generate_video_thumbnail_set(app, &path_text, &hash, size_i64, 16)?;
                     for (slot_index, thumb_path) in &slots {
-                        let _ = upsert_container_thumbnail(&conn, outcome.container_id, *slot_index, thumb_path)?;
+                        let _ = upsert_container_thumbnail(&tx, outcome.container_id, *slot_index, thumb_path)?;
                     }
                     if let Some((_, primary)) = slots.first() {
-                        if upsert_thumbnail(&conn, inserted_file_id, primary)? {
+                        if upsert_thumbnail(&tx, inserted_file_id, primary)? {
                             result.updated_thumbnails += 1;
                         } else {
                             result.created_thumbnails += 1;
@@ -3571,20 +3581,20 @@ fn register_folder_blocking(
                 } else if let Some(thumbnail_path) =
                     generate_thumbnail_for_file(app, &path_text, &hash, size_i64, kind)?
                 {
-                    if upsert_thumbnail(&conn, inserted_file_id, &thumbnail_path)? {
+                    if upsert_thumbnail(&tx, inserted_file_id, &thumbnail_path)? {
                         result.updated_thumbnails += 1;
                     } else {
                         result.created_thumbnails += 1;
                     }
-                    let _ = upsert_container_thumbnail(&conn, outcome.container_id, 0, &thumbnail_path)?;
+                    let _ = upsert_container_thumbnail(&tx, outcome.container_id, 0, &thumbnail_path)?;
                 }
             } else if detect_container_type(&filename) == "archive" {
                 let (slots, _) = generate_archive_thumbnail_set(app, &path_text, &hash, size_i64, 16)?;
                 for (slot_index, thumb_path) in &slots {
-                    let _ = upsert_container_thumbnail(&conn, outcome.container_id, *slot_index, thumb_path)?;
+                    let _ = upsert_container_thumbnail(&tx, outcome.container_id, *slot_index, thumb_path)?;
                 }
                 if let Some((_, primary)) = slots.first() {
-                    if upsert_thumbnail(&conn, inserted_file_id, primary)? {
+                    if upsert_thumbnail(&tx, inserted_file_id, primary)? {
                         result.updated_thumbnails += 1;
                     } else {
                         result.created_thumbnails += 1;
@@ -3593,7 +3603,7 @@ fn register_folder_blocking(
 
                 if let Err(err) = rebuild_archive_virtual_hierarchy(
                     app,
-                    &conn,
+                    &tx,
                     outcome.container_id,
                     &path_text,
                     &hash,
@@ -3605,6 +3615,16 @@ fn register_folder_blocking(
                     );
                 }
             }
+        }
+
+        batch_count = batch_count.saturating_add(1);
+        if batch_count >= 64 {
+            tx.commit()
+                .map_err(|e| format!("failed to commit registration batch: {e}"))?;
+            tx = conn
+                .transaction()
+                .map_err(|e| format!("failed to start registration transaction: {e}"))?;
+            batch_count = 0;
         }
 
         if result.scanned_files % 25 == 0 || result.scanned_files == total_files {
@@ -3626,6 +3646,9 @@ fn register_folder_blocking(
             );
         }
     }
+
+    tx.commit()
+        .map_err(|e| format!("failed to commit final registration batch: {e}"))?;
 
     result.processing_elapsed_ms = elapsed_ms(processing_started);
 
@@ -4289,51 +4312,70 @@ fn search_files_for_connection(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(|s| format!("%{s}%"));
-        let tag_value = tag_query
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+    let tag_value = tag_query
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let tag_id = match tag_value {
+        Some(ref tag) => match conn.query_row("SELECT id FROM tags WHERE name = ?", [tag], |row| {
+            row.get::<_, i64>(0)
+        }) {
+            Ok(id) => Some(id),
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(Vec::new()),
+            Err(e) => return Err(format!("failed to resolve tag id for search: {e}")),
+        },
+        None => None,
+    };
+
+    let mut sql = String::from(
+        "
+        SELECT f.id, f.path, f.filename, f.hash, f.size, f.created_at, f.source_created_unix_ms, t.thumbnail_path
+        FROM files f
+        LEFT JOIN file_ratings fr ON fr.file_id = f.id
+        LEFT JOIN thumbnails t ON t.file_id = f.id
+        WHERE 1=1
+        ",
+    );
+    let mut sql_params: Vec<Value> = Vec::new();
+
+    if let Some(pattern) = path_pattern {
+        sql.push_str(" AND f.path LIKE ?");
+        sql_params.push(Value::Text(pattern));
+    }
+    if let Some(pattern) = filename_pattern {
+        sql.push_str(" AND f.filename LIKE ?");
+        sql_params.push(Value::Text(pattern));
+    }
+    if let Some(tag_id) = tag_id {
+        sql.push_str(" AND EXISTS (SELECT 1 FROM file_tags ft WHERE ft.file_id = f.id AND ft.tag_id = ?)");
+        sql_params.push(Value::Integer(tag_id));
+    }
+    if let Some(min_rating) = min_rating {
+        sql.push_str(" AND fr.rating >= ?");
+        sql_params.push(Value::Integer(min_rating));
+    }
+    if let Some(created_after) = created_after_unix_ms {
+        sql.push_str(
+            " AND COALESCE(f.source_created_unix_ms, CAST(strftime('%s', f.created_at) AS INTEGER) * 1000) >= ?",
+        );
+        sql_params.push(Value::Integer(created_after));
+    }
+    if let Some(created_before) = created_before_unix_ms {
+        sql.push_str(
+            " AND COALESCE(f.source_created_unix_ms, CAST(strftime('%s', f.created_at) AS INTEGER) * 1000) <= ?",
+        );
+        sql_params.push(Value::Integer(created_before));
+    }
+
+    sql.push_str(" ORDER BY f.updated_at DESC, f.id DESC LIMIT ?");
+    sql_params.push(Value::Integer(i64::from(cap)));
 
     let mut stmt = conn
-        .prepare(
-            "
-                        SELECT f.id, f.path, f.filename, f.hash, f.size, f.created_at, f.source_created_unix_ms, t.thumbnail_path
-                        FROM files f
-                        LEFT JOIN file_ratings fr ON fr.file_id = f.id
-                        LEFT JOIN thumbnails t ON t.file_id = f.id
-                        WHERE (?1 IS NULL OR f.path LIKE ?1)
-                            AND (?2 IS NULL OR f.filename LIKE ?2)
-                            AND (
-                                ?3 IS NULL OR EXISTS (
-                                    SELECT 1
-                                    FROM file_tags ft
-                                    INNER JOIN tags t ON t.id = ft.tag_id
-                                    WHERE ft.file_id = f.id
-                                        AND t.name = ?3
-                                )
-                            )
-                            AND (?4 IS NULL OR fr.rating >= ?4)
-                            AND (
-                                ?5 IS NULL OR COALESCE(f.source_created_unix_ms, CAST(strftime('%s', f.created_at) AS INTEGER) * 1000) >= ?5
-                            )
-                            AND (
-                                ?6 IS NULL OR COALESCE(f.source_created_unix_ms, CAST(strftime('%s', f.created_at) AS INTEGER) * 1000) <= ?6
-                            )
-                        ORDER BY f.updated_at DESC, f.id DESC
-                        LIMIT ?7
-            ",
-        )
+        .prepare(&sql)
         .map_err(|e| format!("failed to prepare search query: {e}"))?;
 
     let rows = stmt
-                .query_map(params![
-            path_pattern,
-            filename_pattern,
-            tag_value,
-            min_rating,
-            created_after_unix_ms,
-            created_before_unix_ms,
-            cap
-        ], |row| {
+        .query_map(params_from_iter(sql_params.iter()), |row| {
             Ok(FileRecord {
                 id: row.get(0)?,
                 path: row.get(1)?,
@@ -4903,65 +4945,79 @@ fn search_containers_for_connection(
         .filter(|s| !s.is_empty())
         .map(|s| format!("%{s}%"));
 
-    let mut stmt = conn
-        .prepare(
+    let mut sql = String::from(
+        "
+        SELECT
+            c.id,
+            c.container_type,
+            c.display_name,
+            c.source_path,
+            c.updated_at,
+            COALESCE(child_counts.child_count, 0) AS child_count,
+            CASE
+                WHEN c.container_type = 'combined' THEN COALESCE(ccm.include_children_in_search, 1)
+                ELSE NULL
+            END AS include_children_in_search
+        FROM containers AS c
+        LEFT JOIN (
+            SELECT parent_container_id, COUNT(*) AS child_count
+            FROM container_children
+            GROUP BY parent_container_id
+        ) AS child_counts ON child_counts.parent_container_id = c.id
+        LEFT JOIN combined_container_meta ccm ON ccm.container_id = c.id
+        WHERE 1=1
+        ",
+    );
+    let mut sql_params: Vec<Value> = Vec::new();
+
+    if let Some(pattern) = path_pattern {
+        sql.push_str(" AND c.source_path LIKE ?");
+        sql_params.push(Value::Text(pattern));
+    }
+    if let Some(pattern) = name_pattern {
+        sql.push_str(" AND c.display_name LIKE ?");
+        sql_params.push(Value::Text(pattern));
+    }
+    if !include_virtual {
+        sql.push_str(" AND c.container_type != 'archive_virtual'");
+    }
+    if let Some(created_after) = created_after_unix_ms {
+        sql.push_str(
+            " AND COALESCE(c.source_created_unix_ms, CAST(strftime('%s', c.created_at) AS INTEGER) * 1000) >= ?",
+        );
+        sql_params.push(Value::Integer(created_after));
+    }
+    if let Some(created_before) = created_before_unix_ms {
+        sql.push_str(
+            " AND COALESCE(c.source_created_unix_ms, CAST(strftime('%s', c.created_at) AS INTEGER) * 1000) <= ?",
+        );
+        sql_params.push(Value::Integer(created_before));
+    }
+    if respect_child_visibility {
+        sql.push_str(
             "
-            SELECT
-                c.id,
-                c.container_type,
-                c.display_name,
-                c.source_path,
-                c.updated_at,
-                                COALESCE(child_counts.child_count, 0) AS child_count,
-                                CASE
-                                        WHEN c.container_type = 'combined' THEN COALESCE(ccm.include_children_in_search, 1)
-                                        ELSE NULL
-                                END AS include_children_in_search
-            FROM containers AS c
-            LEFT JOIN (
-                SELECT parent_container_id, COUNT(*) AS child_count
-                FROM container_children
-                GROUP BY parent_container_id
-            ) AS child_counts ON child_counts.parent_container_id = c.id
-                        LEFT JOIN combined_container_meta ccm ON ccm.container_id = c.id
-            WHERE (?1 IS NULL OR c.source_path LIKE ?1)
-              AND (?2 IS NULL OR c.display_name LIKE ?2)
-              AND (?3 = 1 OR c.container_type != 'archive_virtual')
-              AND (
-                  ?5 IS NULL OR COALESCE(c.source_created_unix_ms, CAST(strftime('%s', c.created_at) AS INTEGER) * 1000) >= ?5
-              )
-              AND (
-                  ?6 IS NULL OR COALESCE(c.source_created_unix_ms, CAST(strftime('%s', c.created_at) AS INTEGER) * 1000) <= ?6
-              )
-              AND (
-                  ?4 = 0 OR NOT EXISTS (
-                      SELECT 1
-                      FROM container_children cc_hidden
-                      INNER JOIN containers parent_c ON parent_c.id = cc_hidden.parent_container_id
-                      LEFT JOIN combined_container_meta hidden_meta ON hidden_meta.container_id = parent_c.id
-                      WHERE cc_hidden.child_container_id = c.id
-                        AND parent_c.container_type = 'combined'
-                        AND COALESCE(hidden_meta.include_children_in_search, 1) = 0
-                  )
-              )
-            ORDER BY c.updated_at DESC, c.id DESC
-                        LIMIT ?7
+            AND NOT EXISTS (
+                SELECT 1
+                FROM container_children cc_hidden
+                INNER JOIN containers parent_c ON parent_c.id = cc_hidden.parent_container_id
+                LEFT JOIN combined_container_meta hidden_meta ON hidden_meta.container_id = parent_c.id
+                WHERE cc_hidden.child_container_id = c.id
+                  AND parent_c.container_type = 'combined'
+                  AND COALESCE(hidden_meta.include_children_in_search, 1) = 0
+            )
             ",
-        )
+        );
+    }
+
+    sql.push_str(" ORDER BY c.updated_at DESC, c.id DESC LIMIT ?");
+    sql_params.push(Value::Integer(i64::from(cap)));
+
+    let mut stmt = conn
+        .prepare(&sql)
         .map_err(|e| format!("failed to prepare container search query: {e}"))?;
 
     let rows = stmt
-        .query_map(
-            params![
-                path_pattern,
-                name_pattern,
-                include_virtual,
-                respect_child_visibility,
-                created_after_unix_ms,
-                created_before_unix_ms,
-                cap
-            ],
-            |row| {
+        .query_map(params_from_iter(sql_params.iter()), |row| {
             Ok(ContainerRecord {
                 id: row.get(0)?,
                 container_type: row.get(1)?,
@@ -4971,8 +5027,7 @@ fn search_containers_for_connection(
                 child_count: row.get(5)?,
                 include_children_in_search: row.get::<_, Option<i64>>(6)?.map(|v| v != 0),
             })
-        },
-        )
+        })
         .map_err(|e| format!("failed to query container search results: {e}"))?;
 
     let mut out = Vec::new();

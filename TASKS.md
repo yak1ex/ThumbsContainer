@@ -18,8 +18,8 @@ The project has a buildable desktop baseline with completed registration, persis
 ## Active task
 
 - Task: T014
-- Current step: Plan refreshed for TB-scale targets; begin scale-hardening implementation with registration write-path and query/index profiling first.
-- Next step: Implement T014 profiling and first optimization slice, then capture benchmark and query-plan evidence.
+- Current step: Registration write-path batching fix and low-risk search/index optimization slice implemented; backend and user verification for this slice recorded.
+- Next step: Capture representative benchmark/query-plan artifacts and continue the next measured registration-throughput optimization slice.
 - Waiting on: none
 - Required action: none
 
@@ -406,7 +406,7 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
 
 ### T014 - Harden performance at scale
 
-- Status: pending
+- Status: in progress
 - Objective: Keep registration, browsing, and search responsive for large media libraries.
 - Scope:
   - Review indexes and tune common queries used by search, recent listings, and container navigation.
@@ -417,13 +417,28 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
   - The objective is implemented without violating project constraints.
   - Relevant configured checks pass, and user verification is recorded where required.
 - Implemented:
-  - None.
+  - Added `idx_files_updated_at` index to improve recent-file and search ordering on large libraries.
+  - Reworked file search query construction from static nullable-OR predicates into dynamic SQL with only active filters, reducing planner overhead and broad OR branches for large datasets.
+  - Reworked container search query construction similarly to dynamic active-filter SQL, including conditional archive-virtual and combined-child-visibility predicates.
+  - Optimized exact tag search by resolving tag ID once and filtering via `file_tags.tag_id` existence, avoiding per-row `tags` join work in the search predicate.
+  - Fixed registration write-path batch finalization by committing the final pending transaction batch before post-processing.
 - Verification:
-  - Not run.
+  - `cargo check` passed.
+  - `cargo test --lib` passed (17 passed, 0 failed), including:
+    - `search_files_applies_created_datetime_bounds_inclusive`
+    - `search_containers_applies_created_datetime_bounds_inclusive`
+  - User verification on Windows desktop recorded:
+    - `npm run check` passed (`svelte-check found 0 errors and 0 warnings`).
+    - `npm run tauri dev` launched successfully; registration progress remained smooth; cancellation worked.
+    - Search by filename, extension, datetime, tag, and rating worked.
+    - Move-detection behavior was validated by renaming a registered file path and re-registering; path updated while assigned tag metadata remained preserved.
 - Remaining:
-  - All implementation and verification remain.
+  - Capture benchmark and query-plan evidence on representative large datasets to quantify this slice and identify the next bottleneck.
+  - Evaluate optional registration fast path for unchanged files (path + size + modified timestamp match) with explicit opt-in rehash behavior, while keeping full-hash as default correctness path.
+  - Continue with follow-up index and query tuning based on measured hotspots.
 - Notes:
-  - Current review indicates registration currently performs file and container writes in per-file autocommit flow, and search currently relies on broad `%...%` LIKE filters plus exact tag equality. These are priority profiling targets for this task.
+  - Search still uses `%...%` `LIKE` for path/name text matching; future scaling work may require an additional indexed strategy for substring workloads.
+  - User feedback for future tasks: classification UX and search/result presentation ergonomics (thumbnail consistency, checkbox layout, long result pagination, benchmark list growth, rating input affordance) should be tracked as separate HMI improvements.
 
 ### T015 - Improve testing and release reliability
 
