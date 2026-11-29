@@ -13,54 +13,58 @@ Develop a Windows desktop application for registering, organizing, previewing, c
 
 ## Current status
 
-The project has a buildable desktop baseline with completed registration, persistence, classification search, container modeling, registration progress controls, image/video/archive previews, thumbnail maintenance, background thumbnail jobs, archive diagnostics, archive-derived virtual container hierarchy, combined-container UX and search semantics, and a persisted nested-archive traversal policy. Dedupe flow, creation-datetime persistence/search criteria, network-storage registration baseline tuning, extension targeting, and stale-reference repair are completed. Remaining priorities are TB-scale performance hardening, large-library search and tag-discovery ergonomics, classification schema evolution, release reliability, archive video previews, and migration cleanup.
+The project has a buildable desktop baseline with completed registration, persistence, classification search, container modeling, registration progress controls, image/video/archive previews, thumbnail maintenance, background thumbnail jobs, archive diagnostics, archive-derived virtual container hierarchy, combined-container UX and search semantics, and a persisted nested-archive traversal policy. Dedupe flow, creation-datetime persistence/search criteria, network-storage registration baseline tuning, extension targeting, and stale-reference repair are completed. T027's bounded existing-tag discovery and Classification tag editing are user-confirmed, and its configured frontend check passes. T028 is the next priority for broader UI usability, separate from tag-specific work. T014's current implementation and synthetic evidence remain useful, but further performance tuning is deprioritized until representative measurements identify a bottleneck with a worthwhile, measurable expected gain. Real-library common/rare tag comparison remains unrepresentative because only a few files are tagged; do not ask the user to manufacture tag data.
 
 ## Active task
 
-- Task: T014
-- Current step: Registration write-path batching fix and low-risk search/index optimization slice implemented; backend and user verification for this slice recorded.
-- Next step: Capture representative benchmark/query-plan artifacts and continue the next measured registration-throughput optimization slice.
-- Waiting on: none
-- Required action: none
+- Task: T028
+- Current step: Added a separate task for usability across the application, not only tag-related UI.
+- Next step: Review the main user workflows, identify and prioritize recurring usability friction, then implement focused improvements.
+- Waiting on: Nothing; this review can proceed without additional data or user setup.
+- Required action: None. The next step is an agent-led UI review; T027's updated tag workflow has been confirmed by the user.
 
 ## Current plan
 
 This ordered list expresses the agreed execution order. Task IDs provide stable identity only; their numbering does not imply priority or sequence. Continue actionable active work first. Otherwise, select the first actionable item here, skipping work that is blocked or waiting on the user without silently reordering the plan.
 
 Planning date: 2026-10-30
+Last reviewed: 2026-11-30
 
-1. Phase 1 - T014 scale hardening (registration and search first)
-  - Why now: target datasets are extremely large (TB order and high file counts), and current bottlenecks are most impactful in registration and search paths.
+1. Phase 1 - T028 improve overall UI usability
+  - Why now: the user confirmed the tag UI improvement and noted that usability issues extend across the application. This is now higher priority than further tuning without representative evidence of worthwhile gains.
   - Deliverables:
-    - Profile and optimize registration write path for large runs (including transaction strategy and DB write batching while preserving cancellation and correctness behavior).
-    - Profile and tune high-frequency search/list queries with representative large-library datasets.
-    - Add or adjust indexes based on measured query plans and benchmarks.
-    - Record repeatable baseline and post-change benchmark evidence in repository scripts and TASKS verification logs.
-  - Verification target: repeatable cold/warm benchmark deltas, query-plan evidence, and green `cargo check`, `cargo test --lib`, `npm run check`.
-2. Phase 2 - T027 large-library search indexing and tag-discovery UX
-  - Why next: with large libraries, discoverability speed and precision (especially by tags) is a core workflow, not an optional enhancement.
-  - Deliverables:
-    - Improve tag search from single exact-match only into scalable workflows (exact/prefix/contains modes or equivalent indexed strategy).
-    - Add backend tag suggestion endpoint(s) and UI-assisted tag query input for large tag sets.
-    - Define and implement indexing strategy for file/container text search and tag lookup that remains deterministic and migration-safe.
-  - Verification target: regression tests for search semantics, benchmark snapshots on large datasets, and user validation of tag-search usability.
-3. Phase 3 - T013 classification schema evolution
-  - Why next: richer metadata editing should follow search/index groundwork so schema changes align with scalable query behavior.
-  - Deliverables: multi-dimension ratings, tag normalization and suggestion support, migration-safe classification versioning.
-  - Verification target: migration and backward-compatibility tests; UI checks for edit and bulk operations.
-4. Phase 4 - T019 archive video previews
-  - Why now-later: improves mixed-media archive usability, but lower urgency than scale and search constraints.
-  - Deliverables: extracted-video detection, sampled representative frames, deterministic image-versus-video fallback rules aligned with traversal policy from T012.
-  - Verification target: backend tests for fallback ordering and skip reasons; user validation on mixed archive datasets.
-5. Phase 5 - T015 testing and release reliability
-  - Why paired-later: reliability work should codify and protect the scale/search behavior added in Phases 1-4.
+    - Review registration, Search/results, Classification, container browsing, duplicates, and maintenance workflows for concrete usability friction.
+    - Prioritize improvements by user impact and implementation risk; track substantial areas separately rather than bundling a broad redesign.
+    - Preserve accessibility, responsive layouts, and visible/actionable operation feedback.
+  - Verification target: focused frontend checks and user validation of changed Windows UI workflows.
+2. Phase 2 - T015 testing and release reliability
+  - Why next: establish regression and release gates alongside user-facing improvements, before adding more database behavior or media workflows.
   - Deliverables: expanded backend/frontend regression coverage, Windows packaging/upgrade checklist, release readiness verification matrix.
   - Verification target: green automated checks and reproducible release checklist execution.
-6. Phase 6 - T021 migration cleanup and T023 configurable storage
-  - Why later: both remain important but are lower priority than core TB-scale performance and search correctness.
-  - Deliverables: temporary-migration cutover and cleanup, configurable app-data root with deterministic initialization or relocation behavior.
-  - Verification target: fresh-database initialization checks, migration-path checks, and user validation of custom storage-root behavior on Windows.
-
+3. Phase 3 - T013 classification schema evolution
+  - Why now: safely evolve ratings and tag management after identifying broader workflow friction.
+  - Deliverables: multi-dimension ratings, tag normalization and suggestion support, explicit management of unused tag definitions, migration-safe classification versioning.
+  - Verification target: migration and backward-compatibility tests; UI checks for edit and bulk operations.
+4. Phase 4 - T014 evidence-led scale hardening
+  - Why later: performance remains important, but further optimization should follow representative measurements and show expected user impact that justifies complexity; current evidence is mixed and does not establish TB-scale behavior.
+  - Deliverables:
+    - Repeat full-hash cold-registration measurements on a representative high-file-count Windows library; keep the opt-in unchanged-file mode separate from default correctness behavior.
+    - Profile real tag/rating searches when the library naturally contains a representative tagged/rated population; do not ask the user to manufacture data. Continue profiling remaining path/name substring and listing hot paths before deciding on FTS, more indexes, or other structural changes.
+    - Before implementation, document a measured baseline, the bottleneck, and the expected benefit; defer changes whose repeated results show only marginal or workload-specific gains.
+    - Extend the benchmark corpus and repeat runs toward the intended TB-scale workload, recording file counts, bytes, cache state, throughput, variance, and query result correctness.
+  - Verification target: repeatable current-build measurements, query-plan and result-correctness tests, and green Rust/frontend checks; user-run Windows evidence where the agent environment cannot reproduce the target workload.
+5. Phase 5 - T019 archive video previews
+  - Why later: improves mixed-media archive usability, but is lower urgency than current UI work, release reliability, classification safety, and evidence-led scale work.
+  - Deliverables: extracted-video detection, sampled representative frames, deterministic image-versus-video fallback rules aligned with traversal policy from T012.
+  - Verification target: backend tests for fallback ordering and skip reasons; user validation on mixed archive datasets.
+6. Phase 6 - T021 migration cleanup
+  - Why now-later: perform cleanup only after T013 schema evolution has stabilized for release.
+  - Deliverables: temporary-migration cutover and cleanup.
+  - Verification target: fresh-database initialization checks and migration-path checks.
+7. Phase 7 - T023 configurable storage
+  - Why later: custom storage-root behavior adds relocation and initialization risk; define it after migration strategy is stable.
+  - Deliverables: configurable app-data root with deterministic initialization or relocation behavior.
+  - Verification target: migration-path checks and user validation of custom storage-root behavior on Windows.
 Cross-phase execution rules:
 - Preserve D001 and never perform automatic destructive duplicate cleanup.
 - Avoid dependency, plugin, capability, or permission changes without explicit user approval per D004.
@@ -68,6 +72,8 @@ Cross-phase execution rules:
 - Keep TASKS.md synchronized with each implementation milestone and verification run.
 - Record verification succinctly per milestone and avoid repeating unchanged command-pass entries.
 - Keep full-hash registration as the default correctness path per D007; faster optional modes must remain explicit opt-in and separately labeled.
+- Do not infer TB-scale performance from the existing 4.48 GB network benchmark or 50,000-file synthetic query test; record dataset size and repeated-sample variance with each conclusion.
+- Keep tasks that require a user-owned Windows dataset or UI check explicitly in progress and waiting; do not silently mark them complete or reorder around their evidence requirements.
 
 ## Tasks
 
@@ -391,6 +397,7 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
 - Scope:
   - Support multiple rating dimensions.
   - Add tag suggestions, normalization, and bulk operations.
+  - Support explicit user-initiated removal of tag definitions that no longer have assigned files; never delete such definitions automatically when the last assignment is removed.
   - Define migration-safe classification versioning.
 - Acceptance criteria:
   - The objective is implemented without violating project constraints.
@@ -402,11 +409,11 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
 - Remaining:
   - All implementation and verification remain.
 - Notes:
-  - None.
+  - Unassigned tag definitions are intentionally retained. Any future removal capability should be explicit and limited to the requested unused tag.
 
 ### T014 - Harden performance at scale
 
-- Status: in progress
+- Status: pending
 - Objective: Keep registration, browsing, and search responsive for large media libraries.
 - Scope:
   - Review indexes and tune common queries used by search, recent listings, and container navigation.
@@ -422,21 +429,252 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
   - Reworked container search query construction similarly to dynamic active-filter SQL, including conditional archive-virtual and combined-child-visibility predicates.
   - Optimized exact tag search by resolving tag ID once and filtering via `file_tags.tag_id` existence, avoiding per-row `tags` join work in the search predicate.
   - Fixed registration write-path batch finalization by committing the final pending transaction batch before post-processing.
+  - Added query-plan regression coverage to assert recent-file ordering uses `idx_files_updated_at`, guarding planner/index regressions in future changes.
+  - Updated `scripts/t024-benchmark-harness.ps1` to normalize PowerShell FileSystem provider prefixes from benchmark folder inputs so UNC paths are passed to the benchmark CLI correctly.
+  - Captured new large-dataset cold and warm benchmark snapshots in `scripts/t024-real-bench/t014-20261031/report.md`.
+  - Added an opt-in unchanged-file fast path in registration that skips hashing when path, size, and source-modified timestamp match an existing file record.
+  - Preserved full-hash as the default registration path and wired the opt-in mode through benchmark CLI preset configuration for measured comparisons.
+  - Added `source_modified_unix_ms` persistence and migration/index coverage for stable unchanged-file shortcut checks.
+  - Reduced skip-mode cold-path overhead by preloading existing-file hints for the target folder and switching unchanged-file checks from per-file DB queries to in-memory lookups.
+  - Skipped group-container postprocess rebuild when registration produced no inserted files and no moved-path updates, removing unnecessary warm-path postprocess work.
+  - Reworked `list_containers_for_combining` from nullable-OR predicates to dynamic SQL predicates so inactive filters do not widen planner branches.
+  - Added `idx_containers_type_updated_at` index to improve container listing paths that filter by type and order by recency.
+  - Reworked `list_containers_for_combining` into a two-phase query (candidate rows first, child counts only for selected IDs) to avoid whole-table child-count aggregation work.
+  - Simplified `search_containers` child-count computation into an indexed correlated subquery path to avoid global child-count aggregation in each search call.
+  - Reworked `search_containers` combined-child visibility filtering from per-row correlated `NOT EXISTS` to a set-based exclusion predicate over hidden combined children.
+  - Added regression coverage that checks search-container query plans keep using indexed container-children access paths for child counting and hidden-child filtering.
+  - Reworked `search_containers` into a two-phase path (filtered/sorted base container rows first, then child counts only for selected IDs) to avoid counting work for non-returned rows.
+  - Reworked `search_files` to avoid unconditional joins by using dynamic rating filters and two-phase thumbnail lookup for selected result IDs.
+  - Reworked `search_files` rating filtering from correlated `EXISTS` to a conditional `INNER JOIN file_ratings` path (`min_rating` only), preserving no-rating fast path while giving the planner a direct indexed rating join when enabled.
+  - Reworked `search_files` tag filtering from correlated `EXISTS` to a conditional `INNER JOIN file_tags` path (`tag_query` only), preserving no-tag fast path while giving the planner a direct indexed tag join when enabled.
+  - Added a bounded recent-file probe for tag-only searches, using `idx_files_updated_at` and indexed tag membership to return early for common tags; when the probe cannot fill the requested page, it falls back to the existing tag-index join so sparse-tag results remain complete.
+  - Added composite indexes `idx_file_ratings_rating_file_id` and `idx_file_tags_tag_id_file_id` to improve join-locality for active rating/tag filters in file search.
+  - Added regression coverage `search_files_rating_filter_uses_rating_index` to verify file search rating queries keep using `idx_file_ratings_rating`.
+  - Added regression coverage `search_files_tag_filter_uses_tag_index` to verify file search tag queries keep using `idx_file_tags_tag_id`.
+  - Added regression coverage for ordered-probe result correctness on dense and sparse tags and for use of `idx_files_updated_at`.
+  - Added per-request thumbnail data-url cache reuse across `list_recent_files`, `search_files`, `list_duplicate_groups`, `list_quarantined_duplicates`, and `list_container_thumbnails` to reduce repeated thumbnail file reads when the same thumbnail path appears multiple times in one response.
+  - Reworked `list_recent_files` into a two-phase query path (`list_recent_files_for_connection`): fetch capped recent rows from `files` first, then resolve thumbnails only for selected file IDs.
+  - Reworked `list_recent_containers` into a two-phase query path (`list_recent_containers_for_connection`): fetch capped recent container rows first (with archive thumbnail-priority ordering preserved), then resolve child counts only for selected container IDs.
+  - Reworked `list_container_children` into a two-phase query path (`list_container_children_for_connection`): fetch ordered child rows for the selected parent first, then resolve child counts only for selected child container IDs.
+  - Reworked `list_quarantined_duplicates` into a two-phase query path (`list_quarantined_duplicates_for_connection`): fetch capped active quarantine rows first, then resolve thumbnails only for selected file IDs.
+  - Added partial index `idx_duplicate_quarantine_history_active_id` (`id DESC` where `restored_at IS NULL AND purged_at IS NULL`) to accelerate active quarantine recency queries.
+  - Added regression coverage `quarantined_duplicates_query_plan_uses_active_history_index` to verify quarantined-duplicate listing keeps using `idx_duplicate_quarantine_history_active_id`.
+  - Reworked `get_duplicate_overview` into a consolidated one-pass aggregation path (`get_duplicate_overview_for_connection`) that computes `total_files`, `duplicate_groups`, and `duplicate_files` from a single grouped scan of `files`, then resolves active quarantine count.
+  - Added regression coverage `duplicate_overview_aggregates_counts_in_one_pass` to verify duplicate-overview counter correctness across mixed duplicate and non-duplicate groups.
+  - Added regression coverage `duplicate_overview_query_plan_uses_hash_size_index` to verify duplicate-overview aggregation keeps using `idx_files_hash_size`.
+  - Reworked bulk quarantine purge to reuse a single database connection by introducing `purge_quarantined_duplicate_for_connection` and routing `purge_all_quarantined_duplicates` through the helper, removing per-file database reopen overhead during large purge batches.
+  - Reworked orphan-container cleanup in `remove_file_and_orphaned_container` from three `COUNT` probes into a single conditional `DELETE ... WHERE NOT EXISTS (...)` statement, and explicitly remove `file_containers` links before file deletion so helper behavior stays consistent in both FK and non-FK test schemas.
+  - Reworked `purge_all_quarantined_duplicates` to batch-load active quarantine candidates with one `duplicate_quarantine_history` + `files` read, then purge with resolved history and path values, removing per-file active-entry and file-identity lookup queries during bulk purge.
+  - Extended bulk purge candidate preloading to include `file_containers.container_id` and reused that linked container ID in purge removal, removing one per-file lookup query from the bulk purge loop.
+  - Deferred quarantine-directory empty checks during bulk purge and performed directory cleanup once per successfully purged quarantine directory, removing repeated per-file `read_dir` scans for shared quarantine folders.
+  - Removed per-file pre-delete `Path::exists` checks in quarantine purge and switched to direct delete with `NotFound` handling, avoiding an extra filesystem stat per purge candidate.
+  - Added regression coverage `purge_quarantined_duplicate_helper_reuses_connection_and_marks_purged` to verify helper-level purge semantics (disk delete, file-row removal, and `purged_at` history update).
+  - Added regression coverage `bulk_purge_quarantined_duplicates_removes_empty_quarantine_directory` to verify deferred bulk cleanup still removes empty quarantine directories after successful purge.
+  - Added regression coverage `remove_file_and_orphaned_container_preserves_referenced_parent_and_removes_orphan` to verify conditional orphan cleanup preserves referenced containers and removes unreferenced ones.
+  - Added regression coverage `bulk_purge_quarantined_duplicates_reports_missing_file_rows` to verify bulk purge still reports stale quarantine-history rows whose file records are missing.
+  - Added ignored benchmark-style test `purge_quarantined_duplicate_connection_reuse_benchmark_smoke` and recorded timing evidence in `scripts/t024-real-bench/t014-query-slice/bulk-purge-report.md`.
+  - Reworked `list_duplicate_groups_for_connection` into a set-based query path that preselects capped duplicate groups and resolves ranked files, ratings, and sorted tags in one statement, removing per-group duplicate-file query execution.
+  - Anchored duplicate-group grouped/ranked scans to `idx_files_hash_size` via `INDEXED BY` and added regression coverage `duplicate_groups_query_plan_uses_hash_size_index` to guard against planner regressions.
+  - Added regression coverage `duplicate_group_query_includes_sorted_tags_and_rating` to verify duplicate-group payloads preserve sorted tag lists and rating values.
+  - Added ignored benchmark-style test `container_query_slice_benchmark_smoke` for focused runtime checks on large synthetic container sets.
+  - Added ignored benchmark-style test `recent_files_query_slice_benchmark_smoke` and recorded timing evidence in `scripts/t024-real-bench/t014-query-slice/recent-report.md`.
+  - Added ignored benchmark-style test `recent_containers_query_slice_benchmark_smoke` and recorded timing evidence in `scripts/t024-real-bench/t014-query-slice/recent-containers-report.md`.
+  - Added ignored benchmark-style test `container_children_query_slice_benchmark_smoke` and recorded timing evidence in `scripts/t024-real-bench/t014-query-slice/container-children-report.md`.
+  - Added ignored benchmark-style test `quarantined_duplicates_query_slice_benchmark_smoke` and recorded timing evidence in `scripts/t024-real-bench/t014-query-slice/quarantine-report.md`.
+  - Added ignored benchmark test `quarantined_duplicates_query_slice_benchmark_real_db_if_available` to capture quarantine-listing timings from the shared real benchmark database when available.
+  - Added ignored benchmark-style test `duplicate_overview_query_slice_benchmark_smoke` and recorded timing evidence in `scripts/t024-real-bench/t014-query-slice/duplicate-overview-report.md`.
+  - Added ignored benchmark-style test `duplicate_groups_query_slice_benchmark_smoke` and recorded timing evidence in `scripts/t024-real-bench/t014-query-slice/duplicate-groups-report.md`.
+  - Added ignored benchmark test `duplicate_groups_query_slice_benchmark_real_db_if_available` to capture duplicate-group listing timings from the shared real benchmark database when available.
+  - Recorded focused container query-slice timing evidence in `scripts/t024-real-bench/t014-query-slice/report.md`.
+  - Added ignored benchmark test `container_query_slice_benchmark_real_db_if_available` and captured real-DB query-slice timings in `scripts/t024-real-bench/t014-query-slice/real-db-report.md`.
+  - Added ignored benchmark tests `file_query_slice_benchmark_smoke`, `file_query_slice_tag_filter_benchmark_smoke`, `file_query_slice_benchmark_real_db_if_available`, and `file_query_slice_benchmark_real_db_nonzero_if_available`, and captured synthetic + real-DB file-query timing evidence in `scripts/t024-real-bench/t014-query-slice/file-report.md`.
+  - Added ignored benchmark test `file_query_tag_only_strategy_benchmark_smoke` and captured dense/sparse tag-only search comparisons in `scripts/t024-real-bench/t014-query-slice/file-report.md`.
 - Verification:
   - `cargo check` passed.
-  - `cargo test --lib` passed (17 passed, 0 failed), including:
+  - `cargo test --lib` passed (20 passed, 0 failed), including:
     - `search_files_applies_created_datetime_bounds_inclusive`
     - `search_containers_applies_created_datetime_bounds_inclusive`
+    - `recent_files_query_plan_uses_updated_at_index`
+    - `unchanged_file_hint_matches_when_path_size_and_modified_match`
+    - `unchanged_file_hint_rejects_mismatch_or_missing_modified_time`
+  - After latest query-tuning slice:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (22 passed, 0 failed), including:
+      - `list_containers_for_combining_excludes_archive_virtual_and_counts_children`
+      - `search_containers_child_count_subquery_uses_parent_index`
+  - After visibility-filter rewrite:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (23 passed, 0 failed), including:
+      - `search_containers_child_count_subquery_uses_parent_index`
+      - `search_containers_hidden_child_filter_uses_parent_child_pk_index`
+  - After two-phase `search_containers` assembly:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (23 passed, 0 failed).
+  - After query-slice benchmark coverage addition:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (23 passed, 0 failed, 1 ignored).
+    - `cargo test --lib container_query_slice_benchmark_smoke -- --ignored --nocapture` passed, reporting:
+      - combine candidate query: `1 ms` (300 rows)
+      - container search query: `2 ms` (300 rows)
+  - Real DB query-slice evidence:
+    - `cargo test --lib container_query_slice_benchmark_real_db_if_available -- --ignored --nocapture` passed, reporting:
+      - combine candidate query: `2 ms` (92 rows, unfiltered query)
+      - container search query: `1 ms` (33 rows for `path=archive`, `name=zip`)
+  - Latest regression check after benchmark refinement:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (23 passed, 0 failed, 2 ignored).
+  - After `search_files` two-phase/conditional-join rewrite:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (23 passed, 0 failed, 3 ignored).
+    - `cargo test --lib file_query_slice_benchmark_smoke -- --ignored --nocapture` passed, reporting:
+      - file search query: `12 ms` (300 rows)
+  - After `search_files` rating-join tuning and regression/real-db coverage:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (24 passed, 0 failed, 4 ignored).
+    - `cargo test --lib file_query_slice_benchmark_smoke -- --ignored --nocapture` passed, reporting:
+      - file search query: `10 ms` (300 rows)
+    - `cargo test --lib file_query_slice_benchmark_real_db_if_available -- --ignored --nocapture` passed, reporting:
+      - file search query: `1 ms` (0 rows for `path=archive`, `name=zip`, `min_rating=3`)
+  - After `search_files` tag-join tuning and expanded file query-slice coverage:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (25 passed, 0 failed, 5 ignored).
+    - `cargo test --lib file_query_slice_benchmark_smoke -- --ignored --nocapture` passed, reporting:
+      - file search query: `12 ms` (300 rows)
+    - `cargo test --lib file_query_slice_tag_filter_benchmark_smoke -- --ignored --nocapture` passed, reporting:
+      - file search query with tag filter: `14 ms` (300 rows)
+    - `cargo test --lib file_query_slice_benchmark_real_db_if_available -- --ignored --nocapture` passed, reporting:
+      - file search query: `1 ms` (0 rows for `path=archive`, `name=zip`, `min_rating=3`)
+  - After composite file-search filter indexing and non-zero real-DB evidence expansion:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (25 passed, 0 failed, 6 ignored).
+    - `cargo test --lib file_query_slice_benchmark_real_db_nonzero_if_available -- --ignored --nocapture` passed, reporting:
+      - narrow sample query: `18 ms` (1 row, path+filename filter from latest file record)
+      - rating/tag slices were skipped for the current benchmark DB because no ratings and no tagged files were present.
+  - After thumbnail data-url cache reuse optimization:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (26 passed, 0 failed, 6 ignored).
+    - Added regression test `thumbnail_data_url_cache_returns_consistent_value`.
+  - After two-phase `list_recent_files` rewrite:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (26 passed, 0 failed, 7 ignored).
+    - `cargo test --lib recent_files_query_slice_benchmark_smoke -- --ignored --nocapture` passed, reporting:
+      - recent files query: `4 ms` (200 rows, API cap)
+  - After two-phase `list_recent_containers` rewrite:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (27 passed, 0 failed, 8 ignored).
+    - Added regression test `recent_containers_query_plan_uses_thumbnail_container_index`.
+    - `cargo test --lib recent_containers_query_slice_benchmark_smoke -- --ignored --nocapture` passed, reporting:
+      - recent containers query: `32 ms` (250 rows, API cap)
+  - After two-phase `list_container_children` rewrite:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (28 passed, 0 failed, 9 ignored).
+    - Added regression test `list_container_children_query_plan_uses_parent_index`.
+    - `cargo test --lib container_children_query_slice_benchmark_smoke -- --ignored --nocapture` passed, reporting:
+      - container children query: `52 ms` (7,499 rows)
+  - After duplicate-groups prepared-statement reuse and benchmark coverage expansion:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (28 passed, 0 failed, 10 ignored).
+    - `cargo test --lib duplicate_groups_query_slice_benchmark_smoke -- --ignored --nocapture` passed, reporting:
+      - duplicate groups query (initial capture): `577 ms` (200 groups, first group files = 3)
+  - After duplicate-group payload regression coverage and benchmark refresh:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (29 passed, 0 failed, 10 ignored).
+    - `cargo test --lib duplicate_groups_query_slice_benchmark_smoke -- --ignored --nocapture` repeated runs reported:
+      - `306 ms`, `365 ms`, `326 ms` (median `326 ms`; 200 groups, first group files = 3)
+  - After quarantined-duplicate two-phase listing and active-history index hardening:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (30 passed, 0 failed, 11 ignored).
+    - `cargo test --lib quarantined_duplicates_query_slice_benchmark_smoke -- --ignored --nocapture` passed, reporting:
+      - quarantined duplicates query: `2 ms` (600 rows)
+    - `cargo test --lib quarantined_duplicates_query_slice_benchmark_real_db_if_available -- --ignored --nocapture` passed, reporting:
+      - real DB quarantined duplicates query: `1 ms` (`rows = 0`)
+  - After duplicate-overview one-pass aggregation hardening:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (32 passed, 0 failed, 12 ignored).
+    - `cargo test --lib duplicate_overview_query_slice_benchmark_smoke -- --ignored --nocapture` passed, reporting:
+      - duplicate overview query: `5 ms` (`total_files = 18,000`, `duplicate_groups = 6,000`, `duplicate_files = 18,000`, `quarantined_files = 1,500`)
+  - After bulk quarantine purge connection-reuse hardening:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (33 passed, 0 failed, 13 ignored).
+    - `cargo test --lib purge_quarantined_duplicate_connection_reuse_benchmark_smoke -- --ignored --nocapture` passed, reporting:
+      - bulk purge (connection reuse): `1,361 ms` (`1,200` entries)
+  - After orphan-cleanup conditional-delete hardening:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (34 passed, 0 failed, 13 ignored).
+    - `cargo test --lib purge_quarantined_duplicate_connection_reuse_benchmark_smoke -- --ignored --nocapture` repeated runs reported:
+      - `1,249 ms`, `1,200 ms` (median `1,224.5 ms`; `1,200` entries)
+  - After bulk purge batch-read hardening:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (35 passed, 0 failed, 13 ignored).
+    - `cargo test --lib purge_quarantined_duplicate_connection_reuse_benchmark_smoke -- --ignored --nocapture` repeated runs reported:
+      - `914 ms`, `969 ms` (median `941.5 ms`; `1,200` entries)
+  - After bulk purge container-link prefetch hardening:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (36 passed, 0 failed, 15 ignored).
+    - `cargo test --lib purge_quarantined_duplicate_connection_reuse_benchmark_smoke -- --ignored --nocapture` repeated runs reported:
+      - `869 ms`, `871 ms`, `914 ms` (median `871 ms`; `1,200` entries)
+  - After bulk purge deferred-directory-cleanup hardening:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (37 passed, 0 failed, 15 ignored).
+    - `cargo test --lib purge_quarantined_duplicate_connection_reuse_benchmark_smoke -- --ignored --nocapture` repeated runs reported:
+      - `542 ms`, `560 ms`, `575 ms` (median `560 ms`; `1,200` entries)
+  - After bulk purge pre-delete-stat-elision hardening:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (37 passed, 0 failed, 15 ignored).
+    - `cargo test --lib purge_quarantined_duplicate_connection_reuse_benchmark_smoke -- --ignored --nocapture` repeated runs reported:
+      - `464 ms`, `402 ms`, `412 ms` (median `412 ms`; `1,200` entries)
+  - After tag-only adaptive search hardening:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (39 passed, 0 failed, 16 ignored).
+    - Added correctness coverage for dense/sparse tag results and a query-plan guard for `idx_files_updated_at`.
+    - Five-run synthetic benchmark medians for a 50,000-file dataset: 90%-dense tag adaptive query `1.967 ms` vs tag-index join baseline `148.776 ms`; 1%-sparse tag adaptive query `3.764 ms` vs baseline `3.221 ms`. Full details and caveat are recorded in `scripts/t024-real-bench/t014-query-slice/file-report.md`.
+    - Common/rare UI verification is deferred: the user's library has few tagged files, and they will not add tags until the Classification UI is polished.
+  - After set-based duplicate-group query hardening:
+    - `cargo check` passed.
+    - `cargo test --lib` passed (36 passed, 0 failed, 15 ignored).
+    - `cargo test --lib duplicate_groups_query_slice_benchmark_smoke -- --ignored --nocapture` repeated runs reported:
+      - `44 ms`, `37 ms`, `37 ms` (median `37 ms`; 200 groups, first group files = 3)
+    - `cargo test --lib duplicate_groups_query_slice_benchmark_real_db_if_available -- --ignored --nocapture` passed, reporting:
+      - real DB duplicate-groups query: `2 ms` (`groups = 1`, `first_group_files = 2`)
+  - Benchmark harness snapshot on UNC network-share dataset (path intentionally redacted):
+    - without preset total: `524,838 ms`
+    - with preset total: `515,296 ms`
+    - delta: `-9,542 ms` (`-1.818%`), throughput delta `+1.838%`
+  - Warm measured snapshot on the same dataset:
+    - without preset total: `487,345 ms`
+    - with preset total: `479,305 ms`
+    - delta: `-8,040 ms` (`-1.650%`), throughput delta `+1.678%`
+  - Repeated-sample benchmark snapshot (`Runs = 2`) recorded in `scripts/t024-real-bench/t014-20261031-r2/report.md`:
+    - cold median total: without `498.99 s`, with `505.77 s` (delta `+1.36%`)
+    - warm median total: without `414.89 s`, with `0.47 s` (delta `-99.89%`)
+    - warm run details confirm `with` mode skipped hashing for unchanged files (`hashed_bytes = 0`) and completed processing in `~6 ms` per run.
+  - Post hint-preload cold snapshot recorded in `scripts/t024-real-bench/t014-20261031-hintmap/report.md`:
+    - without preset total: `481.49 s`
+    - with preset total: `440.19 s`
+    - delta: `-8.58%`, throughput delta `+9.38%`
+  - Repeated-sample hint-preload benchmark snapshot (`Runs = 2`) recorded in `scripts/t024-real-bench/t014-20261031-hintmap-r2/report.md`:
+    - cold median total: without `479.52 s`, with `451.17 s` (delta `-5.91%`)
+    - cold throughput median: without `8.93 MiB/s`, with `9.48 MiB/s` (delta `+6.16%`)
+    - warm median total: without `380.51 s`, with `0.48 s` (delta `-99.87%`)
+    - warm run details confirm unchanged-file skip mode retained (`with` warm hashed bytes remain `0`).
+  - Postprocess-skip warm snapshot recorded in `scripts/t024-real-bench/t014-20261031-postprocessskip/report.md`:
+    - without preset total: `384.76 s`
+    - with preset total: `0.08 s`
+    - delta: `-99.98%` (with warm path preserved at `hashed_bytes = 0` and `postprocess_elapsed_ms = 0`).
   - User verification on Windows desktop recorded:
     - `npm run check` passed (`svelte-check found 0 errors and 0 warnings`).
     - `npm run tauri dev` launched successfully; registration progress remained smooth; cancellation worked.
     - Search by filename, extension, datetime, tag, and rating worked.
     - Move-detection behavior was validated by renaming a registered file path and re-registering; path updated while assigned tag metadata remained preserved.
 - Remaining:
-  - Capture benchmark and query-plan evidence on representative large datasets to quantify this slice and identify the next bottleneck.
-  - Evaluate optional registration fast path for unchanged files (path + size + modified timestamp match) with explicit opt-in rehash behavior, while keeping full-hash as default correctness path.
-  - Continue with follow-up index and query tuning based on measured hotspots.
+  - Repeat full-hash cold-registration measurements on a current, representative high-file-count Windows library before selecting more registration optimizations.
+  - Measure common and rare tag/rating queries against a representative real database when naturally populated data is available; the user's current library has few tagged files, and they will not add tags until Classification UX is polished. Do not treat synthetic measurements as real-library evidence.
+  - Extend the benchmark corpus and repeat runs toward the intended TB-scale workload; current large-file registration and synthetic search results do not establish TB-scale behavior.
+- Waiting on: user-run Windows measurements from a representative high-file-count library. Real common/rare tag-rating measurements are deferred until the user's existing library naturally has enough tagged/rated files; do not request artificial tag population.
 - Notes:
+  - T014 is intentionally deprioritized, not complete: prior index/query optimizations have regression and synthetic evidence, but representative workload evidence is incomplete. T028 is now the next priority for broader UI work; resume T014 implementation only when measurement identifies a bottleneck and a worthwhile expected gain.
+  - On the 4,481,409,769-byte UNC registration dataset, the repeated hint-map benchmark measured cold `479.52 s` without versus `451.17 s` with the opt-in unchanged-file path (`-5.91%`); warm measured `380.51 s` versus `0.48 s` (`-99.87%`) because unchanged files were not rehashed. A later postprocess-skip warm result of `0.08 s` had only one measured run. These warm gains do not describe the default full-hash behavior, and the cold gain is modest.
+  - The 50,000-file synthetic tag-only comparison measured common-tag search at `1.967 ms` adaptive versus `148.776 ms` tag-index baseline (`-98.68%`), but rare-tag search at `3.764 ms` versus `3.221 ms` (`+16.86%`). Results were correct in that test, but real-world tagged/rated latency has not been measured. The user's current library has few tags on few files, so real common/rare comparisons are deferred, not passed; do not ask the user to manufacture tag data. See `scripts/t024-real-bench/t014-query-slice/file-report.md` and `scripts/t024-real-bench/t014-20261031-hintmap-r2/report.md`.
   - Search still uses `%...%` `LIKE` for path/name text matching; future scaling work may require an additional indexed strategy for substring workloads.
   - User feedback for future tasks: classification UX and search/result presentation ergonomics (thumbnail consistency, checkbox layout, long result pagination, benchmark list growth, rating input affordance) should be tracked as separate HMI improvements.
 
@@ -787,7 +1025,7 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
 
 ### T027 - Scale search indexing and tag-discovery workflows
 
-- Status: pending
+- Status: completed
 - Objective: Keep file and container search responsive and usable with very large libraries and large tag vocabularies.
 - Scope:
   - Expand tag search behavior beyond single exact match where needed for practical discovery at scale.
@@ -798,13 +1036,46 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
   - The objective is implemented without violating project constraints.
   - Relevant configured checks pass, and user verification is recorded where required.
 - Implemented:
+  - Added a bounded, case-insensitive tag-prefix lookup that returns at most 50 names and escapes SQL LIKE wildcard characters in user input.
+  - Added a case-insensitive tag-name index to support ordered prefix suggestions without loading file-tag associations.
+  - Added a Search panel picker that can transfer a selected tag into the exact Search filter or the selected file's Classification editor; the picker is collapsed by default to keep Search focused.
+  - Replaced comma-separated Classification tag editing with removable tag chips and a direct add field; Enter or the Add tag button applies input locally, while the existing Save Classification action persists changes.
+  - Added a collapsed, prefix-filtered existing-tag picker directly to Classification and explained when a file must be selected before editing.
+  - Deduplicated tags added from comma-separated input and retained existing-tag selection from Search.
+  - Tag suggestions refresh after classification saves and report lookup errors in the UI.
+- Verification:
+  - `cargo test --lib search_tags` passed (2 passed, 0 failed).
+  - `cargo test --lib` passed (41 passed, 0 failed, 16 ignored).
+  - `cargo check` passed.
+  - `fnm env --use-on-cd | Out-String | Invoke-Expression; npm run check` passed (`svelte-check found 0 errors and 0 warnings`).
+  - After the Classification editor update, VS Code diagnostics for `src/routes/+page.svelte` reported no errors; this is not a substitute for the configured Svelte check.
+  - The user confirmed the updated Classification UI: using the existing-tag picker, adding and removing a tag, saving, reloading, and seeing the persisted tags (2026-11-30).
+- Remaining:
   - None.
+- Notes:
+  - Results are capped at 50; users can narrow the list by typing a tag prefix.
+  - This task is intentionally separated from T013 to deliver immediate search usability and latency improvements for large libraries before broader classification-schema expansion.
+  - User feedback: the previous Classification UI was painful for ordinary use. The tag-specific polish is user-confirmed; cross-application usability is tracked separately in T028.
+
+### T028 - Improve overall UI usability
+
+- Status: pending
+- Objective: Improve everyday usability across the application, not only tag-related workflows.
+- Scope:
+  - Review registration, Search and results, Classification, container browsing, duplicates, and maintenance workflows for concrete friction.
+  - Prioritize improvements by user impact and implementation risk; break substantial areas into focused tasks rather than bundling a broad redesign.
+  - Preserve accessibility, responsive layouts, and visible, actionable operation feedback.
+- Acceptance criteria:
+  - The review produces a prioritized, evidence-based set of UI improvements.
+  - Implemented slices pass relevant frontend checks and receive Windows UI verification where required.
+- Implemented:
+  - None; the tag editor improvements remain tracked under T027.
 - Verification:
   - Not run.
 - Remaining:
-  - All implementation and verification remain.
+  - Review the core workflows, confirm the most disruptive friction points, and implement focused improvements in priority order.
 - Notes:
-  - This task is intentionally separated from T013 to deliver immediate search usability and latency improvements for large libraries before broader classification-schema expansion.
+  - Prior candidate issues noted in T014 include thumbnail consistency, checkbox layout, long-result pagination, benchmark-list growth, and rating input affordance; treat these as review prompts, not confirmed or exhaustive defects.
 
 ## Decisions
 
@@ -885,6 +1156,17 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
   - Future faster paths must be isolated behind explicit user or operator choice and must not silently replace default semantics.
   - Benchmark or experiment output for faster paths must remain distinguishable from default correctness-mode evidence.
 - Related tasks: T024
+
+### D008 - Retain unassigned tag definitions until explicit removal
+
+- Date: 2026-11-30
+- Status: accepted
+- Decision: Removing a tag assignment from a file must not automatically delete the tag definition. Support for removing an unused tag definition may be added as an explicit user-initiated action.
+- Rationale: A tag with no current file assignments is not necessarily unwanted; automatic cleanup could remove vocabulary the user intends to reuse.
+- Consequences:
+  - Preserve unassigned tag definitions by default.
+  - Any future deletion UI must target the explicitly selected unused tag and clearly confirm the action; do not implement automatic pruning.
+- Related tasks: T013
 
 ## Blocked items
 

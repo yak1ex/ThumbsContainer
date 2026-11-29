@@ -55,6 +55,21 @@ function Ensure-Dir {
     }
 }
 
+function Normalize-BenchmarkPath {
+    param([string]$PathValue)
+
+    if ([string]::IsNullOrWhiteSpace($PathValue)) {
+        return $PathValue
+    }
+
+    $providerPrefix = "Microsoft.PowerShell.Core\FileSystem::"
+    if ($PathValue.StartsWith($providerPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $PathValue.Substring($providerPrefix.Length)
+    }
+
+    return $PathValue
+}
+
 function Get-ScenarioLabel {
     param([string]$ModeName)
 
@@ -124,7 +139,8 @@ function Invoke-BenchmarkPreset {
     )
 
     foreach ($folder in $Folders) {
-        $args += @("--bench-path", $folder)
+        $normalizedFolder = Normalize-BenchmarkPath -PathValue $folder
+        $args += @("--bench-path", $normalizedFolder)
     }
 
     Write-Host "[benchmark] preset=$Preset scenario=$ScenarioLabel runs=$RunsOverride resetDb=$ResetDb delay=${DelaySeconds}s"
@@ -255,8 +271,8 @@ function Format-Report {
         $lines += "Warmup runs before warm scenario: $WarmupCount"
     }
     $lines += ""
-    $lines += "Pre preset: without (double-pass discovery, 8 KiB hash chunk)"
-    $lines += "Post preset: with (single-pass discovery, 1 MiB hash chunk)"
+    $lines += "Pre preset: without (double-pass discovery, 8 KiB hash chunk, hash-always)"
+    $lines += "Post preset: with (single-pass discovery, 1 MiB hash chunk, skip-path-size-modified)"
     $lines += ""
     $lines += "Databases:"
     $lines += "- without preset db: $PreDb"

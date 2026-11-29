@@ -260,9 +260,16 @@
   let searchRespectCombinedChildVisibility = $state(true);
   let searchRan = $state(false);
   let selectedFileId = $state<number | null>(null);
-  let classTagsInput = $state("");
+  let classTags = $state<string[]>([]);
+  let classTagInput = $state("");
   let classRating = $state("");
   let classBusy = $state(false);
+  let tagLookupQuery = $state("");
+  let existingTags = $state<string[]>([]);
+  let tagLookupLoading = $state(false);
+  let tagLookupError = $state("");
+  let tagLookupTimeout: ReturnType<typeof setTimeout> | null = null;
+  let tagLookupRequestId = 0;
   let progress = $state<RegisterProgress | null>(null);
   let cancelRequested = $state(false);
   let overallStartMs = $state<number | null>(null);
@@ -1139,6 +1146,94 @@
     return true;
   }
 
+  function scheduleTagLookup() {
+    if (tagLookupTimeout !== null) {
+      clearTimeout(tagLookupTimeout);
+    }
+    tagLookupTimeout = setTimeout(() => {
+      tagLookupTimeout = null;
+      void loadTagSuggestions();
+    }, 180);
+  }
+
+  async function loadTagSuggestions() {
+    const requestId = ++tagLookupRequestId;
+    tagLookupLoading = true;
+    tagLookupError = "";
+    try {
+      const tags = await invoke<string[]>("search_tags", { query: tagLookupQuery });
+      if (requestId === tagLookupRequestId) {
+        existingTags = tags;
+      }
+    } catch (error) {
+      if (requestId === tagLookupRequestId) {
+        existingTags = [];
+        tagLookupError = `Failed to find tags: ${String(error)}`;
+      }
+    } finally {
+      if (requestId === tagLookupRequestId) {
+        tagLookupLoading = false;
+      }
+    }
+  }
+
+  function useTagInSearch(tag: string) {
+    searchTag = tag;
+    statusMessage = `Tag "${tag}" added to Search. Run Search to view matching files.`;
+  }
+
+  function addTagToClassification(tag: string) {
+    if (selectedFileId === null || classBusy) {
+      return;
+    }
+
+    if (!classTags.includes(tag)) {
+      classTags = [...classTags, tag];
+      statusMessage = `Tag "${tag}" added to Classification. Save Classification to apply it.`;
+    } else {
+      statusMessage = `Tag "${tag}" is already in Classification.`;
+    }
+  }
+
+  function addClassificationTagsFromInput() {
+    if (selectedFileId === null || classBusy) {
+      return;
+    }
+
+    const enteredTags = classTagInput
+      .split(",")
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0);
+
+    if (enteredTags.length === 0) {
+      return;
+    }
+
+    const knownTags = new Set(classTags);
+    const addedTags = enteredTags.filter((tag) => {
+      if (knownTags.has(tag)) {
+        return false;
+      }
+      knownTags.add(tag);
+      return true;
+    });
+    if (addedTags.length > 0) {
+      classTags = [...classTags, ...addedTags];
+      statusMessage = `Added ${addedTags.length} tag(s) to Classification. Save Classification to apply them.`;
+    } else {
+      statusMessage = "Those tags are already in Classification.";
+    }
+    classTagInput = "";
+  }
+
+  function removeClassificationTag(tag: string) {
+    if (classBusy) {
+      return;
+    }
+    classTags = classTags.filter((existingTag) => existingTag !== tag);
+    statusMessage = `Tag "${tag}" removed from Classification. Save Classification to apply the change.`;
+  }
+
   async function initialize() {
     try {
       await invoke<string>("init_database");
@@ -1150,6 +1245,7 @@
       await loadDuplicateGroups();
       await loadQuarantinedDuplicates();
       await loadRegistrationBenchmarks();
+      void loadTagSuggestions();
     } catch (error) {
       statusMessage = `Initialization failed: ${String(error)}`;
     }
@@ -1272,7 +1368,8 @@
       const classification = await invoke<FileClassification>("get_file_classification", {
         fileId
       });
-      classTagsInput = classification.tags.join(", ");
+      classTags = classification.tags;
+      classTagInput = "";
       classRating = classification.rating === null ? "" : String(classification.rating);
       statusMessage = `Classification loaded for file ${fileId}.`;
     } catch (error) {
@@ -1287,11 +1384,6 @@
       return;
     }
 
-    const tags = classTagsInput
-      .split(",")
-      .map((v) => v.trim())
-      .filter((v) => v.length > 0);
-
     const rating = classRating.trim() === "" ? null : Number(classRating);
     if (rating !== null && (!Number.isInteger(rating) || rating < 1 || rating > 5)) {
       statusMessage = "Rating must be an integer from 1 to 5.";
@@ -1304,10 +1396,11 @@
     try {
       await invoke<string>("save_file_classification", {
         fileId: selectedFileId,
-        tags,
+        tags: classTags,
         rating
       });
       statusMessage = `Classification saved for file ${selectedFileId}.`;
+      void loadTagSuggestions();
     } catch (error) {
       statusMessage = `Failed to save classification: ${String(error)}`;
     } finally {
@@ -1696,6 +1789,50 @@
       </div>
     </form>
 
+    <details class="tag-discovery">
+      <summary>Find existing tags</summary>
+      <div class="tag-discovery-content">
+        <input
+          aria-label="Filter existing tags by prefix"
+          placeholder="Type a tag prefix"
+          bind:value={tagLookupQuery}
+          oninput={scheduleTagLookup}
+          disabled={loading}
+        />
+        {#if tagLookupError}
+          <p class="error">{tagLookupError}</p>
+        {:else if tagLookupLoading}
+          <p class="muted">Finding tags...</p>
+        {:else if existingTags.length > 0}
+          <p class="muted">Showing up to 50 tags. Choose an action to use a tag.</p>
+          <div class="tag-suggestion-list">
+            {#each existingTags as tag}
+              <div class="tag-suggestion">
+                <span>{tag}</span>
+                <div class="actions">
+                  <button type="button" class="secondary" onclick={() => useTagInSearch(tag)}>
+                    Use in Search
+                  </button>
+                  <button
+                    type="button"
+                    class="secondary"
+                    onclick={() => addTagToClassification(tag)}
+                    disabled={selectedFileId === null || classBusy}
+                  >
+                    Add to Classification
+                  </button>
+                </div>
+              </div>
+            {/each}
+          </div>
+        {:else}
+          <p class="muted">
+            {tagLookupQuery.trim() ? "No tags match that prefix." : "No existing tags yet. Add tags when classifying a file."}
+          </p>
+        {/if}
+      </div>
+    </details>
+
     {#if searchRan}
       {#if searchResults.length > 0}
         <h3>Files</h3>
@@ -2015,13 +2152,98 @@
 
   <section class="panel">
     <h2>Classification</h2>
+    <p class="muted">
+      {selectedFileId === null
+        ? "Select a file from Search or Recent files to edit its classification."
+        : `Editing classification for file ${selectedFileId}.`}
+    </p>
     <form class="register-form" onsubmit={(e) => e.preventDefault()}>
       <input value={selectedFileId === null ? "" : String(selectedFileId)} placeholder="File ID" disabled />
-      <input
-        placeholder="Tags (comma-separated: favorite, action, reference)"
-        bind:value={classTagsInput}
-        disabled={classBusy || selectedFileId === null}
-      />
+      <div class="classification-tags">
+        <label for="classification-tag-input">Tags</label>
+        {#if classTags.length > 0}
+          <div class="tag-chip-list" aria-label="Classification tags">
+            {#each classTags as tag}
+              <span class="tag-chip">
+                {tag}
+                <button
+                  type="button"
+                  class="tag-chip-remove"
+                  aria-label={`Remove tag ${tag}`}
+                  title={`Remove ${tag}`}
+                  onclick={() => removeClassificationTag(tag)}
+                  disabled={classBusy || selectedFileId === null}
+                >
+                  ×
+                </button>
+              </span>
+            {/each}
+          </div>
+        {:else}
+          <p class="muted">No tags assigned.</p>
+        {/if}
+        <div class="tag-entry-row">
+          <input
+            id="classification-tag-input"
+            placeholder="Type a tag, then press Enter or Add tag"
+            bind:value={classTagInput}
+            onkeydown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                addClassificationTagsFromInput();
+              }
+            }}
+            disabled={classBusy || selectedFileId === null}
+          />
+          <button
+            type="button"
+            class="secondary"
+            onclick={addClassificationTagsFromInput}
+            disabled={classBusy || selectedFileId === null || !classTagInput.trim()}
+          >
+            Add tag
+          </button>
+        </div>
+        <p class="muted">Enter tags one at a time or paste a comma-separated list. Save Classification to apply changes.</p>
+        <details class="tag-discovery classification-tag-discovery">
+          <summary>Browse existing tags</summary>
+          <div class="tag-discovery-content">
+            <input
+              aria-label="Filter existing tags by prefix for Classification"
+              placeholder="Type a tag prefix"
+              bind:value={tagLookupQuery}
+              oninput={scheduleTagLookup}
+              disabled={loading}
+            />
+            {#if tagLookupError}
+              <p class="error">{tagLookupError}</p>
+            {:else if tagLookupLoading}
+              <p class="muted">Finding tags...</p>
+            {:else if existingTags.length > 0}
+              <p class="muted">Showing up to 50 matching tags.</p>
+              <div class="tag-suggestion-list">
+                {#each existingTags as tag}
+                  <div class="tag-suggestion">
+                    <span>{tag}</span>
+                    <button
+                      type="button"
+                      class="secondary"
+                      onclick={() => addTagToClassification(tag)}
+                      disabled={selectedFileId === null || classBusy || classTags.includes(tag)}
+                    >
+                      {classTags.includes(tag) ? "Added" : "Add tag"}
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <p class="muted">
+                {tagLookupQuery.trim() ? "No tags match that prefix." : "No existing tags yet."}
+              </p>
+            {/if}
+          </div>
+        </details>
+      </div>
       <select bind:value={classRating} disabled={classBusy || selectedFileId === null}>
         <option value="">No rating</option>
         <option value="1">1</option>
@@ -2445,6 +2667,101 @@
   .register-form {
     display: grid;
     gap: 0.65rem;
+  }
+
+  .tag-discovery {
+    margin-top: 1rem;
+    border-top: 1px solid #e1e6ef;
+    padding-top: 0.85rem;
+  }
+
+  .tag-discovery summary {
+    cursor: pointer;
+    font-weight: 600;
+  }
+
+  .tag-discovery-content {
+    display: grid;
+    gap: 0.55rem;
+    margin-top: 0.75rem;
+  }
+
+  .tag-suggestion-list {
+    display: grid;
+    gap: 0.5rem;
+    max-height: 16rem;
+    overflow-y: auto;
+    padding: 0.25rem;
+  }
+
+  .tag-suggestion {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    border-bottom: 1px solid #e1e6ef;
+    padding: 0.4rem 0;
+  }
+
+  .tag-suggestion > span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .tag-suggestion .actions {
+    justify-content: flex-end;
+  }
+
+  .tag-suggestion .actions button {
+    padding: 0.5rem 0.65rem;
+    font-size: 0.875rem;
+  }
+
+  .classification-tags {
+    display: grid;
+    gap: 0.45rem;
+  }
+
+  .classification-tags > label {
+    font-weight: 600;
+  }
+
+  .tag-chip-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+  }
+
+  .tag-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    border: 1px solid #cfd8e3;
+    border-radius: 999px;
+    padding: 0.25rem 0.4rem 0.25rem 0.65rem;
+    background: #f5f8fc;
+  }
+
+  button.tag-chip-remove {
+    flex-shrink: 0;
+    width: 1.55rem;
+    height: 1.55rem;
+    border: 0;
+    border-radius: 50%;
+    padding: 0;
+    background: transparent;
+    color: #475569;
+    font-size: 1.15rem;
+    line-height: 1;
+  }
+
+  .tag-entry-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.5rem;
   }
 
   .actions {

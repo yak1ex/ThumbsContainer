@@ -5,7 +5,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -57,9 +57,25 @@ impl RegisterDiscoveryMode {
 }
 
 #[derive(Clone)]
+enum UnchangedFileMode {
+    HashAlways,
+    SkipPathSizeAndModifiedMatch,
+}
+
+impl UnchangedFileMode {
+    fn as_str(&self) -> &'static str {
+        match self {
+            UnchangedFileMode::HashAlways => "hash_always",
+            UnchangedFileMode::SkipPathSizeAndModifiedMatch => "skip_path_size_modified_match",
+        }
+    }
+}
+
+#[derive(Clone)]
 struct RegistrationPerfOptions {
     discovery_mode: RegisterDiscoveryMode,
     hash_chunk_bytes: usize,
+    unchanged_file_mode: UnchangedFileMode,
 }
 
 impl Default for RegistrationPerfOptions {
@@ -67,6 +83,7 @@ impl Default for RegistrationPerfOptions {
         Self {
             discovery_mode: RegisterDiscoveryMode::SinglePass,
             hash_chunk_bytes: 1_048_576,
+            unchanged_file_mode: UnchangedFileMode::HashAlways,
         }
     }
 }
@@ -90,6 +107,7 @@ struct RegistrationBenchmarkCliRunResult {
     run_index: usize,
     discovery_mode: String,
     hash_chunk_kib: u64,
+    unchanged_file_mode: String,
     wall_elapsed_ms: u64,
     result: RegisterResult,
 }
@@ -99,6 +117,7 @@ struct RegistrationBenchmarkCliSummary {
     preset: String,
     discovery_mode: String,
     hash_chunk_kib: u64,
+    unchanged_file_mode: String,
     runs_per_path: usize,
     start_delay_seconds: u64,
     db_path: Option<String>,
@@ -124,6 +143,12 @@ struct RegistrationBenchmarkRecord {
 struct FileSourceCreatedAt {
     unix_ms: Option<i64>,
     source: &'static str,
+}
+
+#[derive(Clone)]
+struct ExistingFileHint {
+    size: i64,
+    source_modified_unix_ms: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -416,11 +441,14 @@ fn parse_registration_benchmark_cli_args(
                     "with" => {
                         options.perf_options.discovery_mode = RegisterDiscoveryMode::SinglePass;
                         options.perf_options.hash_chunk_bytes = 1_048_576;
+                        options.perf_options.unchanged_file_mode =
+                            UnchangedFileMode::SkipPathSizeAndModifiedMatch;
                         options.preset = "with".to_string();
                     }
                     "without" => {
                         options.perf_options.discovery_mode = RegisterDiscoveryMode::DoublePass;
                         options.perf_options.hash_chunk_bytes = 8 * 1024;
+                        options.perf_options.unchanged_file_mode = UnchangedFileMode::HashAlways;
                         options.preset = "without".to_string();
                     }
                     _ => {
@@ -458,6 +486,25 @@ fn parse_registration_benchmark_cli_args(
                     return Err("--bench-hash-chunk-kib must be >= 1".to_string());
                 }
                 options.perf_options.hash_chunk_bytes = kib.saturating_mul(1024);
+            }
+            "--bench-unchanged-file-mode" => {
+                idx += 1;
+                let Some(value) = args.get(idx) else {
+                    return Err(
+                        "--bench-unchanged-file-mode requires a value ('hash-always' or 'skip-path-size-modified')"
+                            .to_string(),
+                    );
+                };
+
+                options.perf_options.unchanged_file_mode = match value.as_str() {
+                    "hash-always" => UnchangedFileMode::HashAlways,
+                    "skip-path-size-modified" => UnchangedFileMode::SkipPathSizeAndModifiedMatch,
+                    _ => {
+                        return Err(format!(
+                            "invalid --bench-unchanged-file-mode value: {value} (use 'hash-always' or 'skip-path-size-modified')"
+                        ));
+                    }
+                };
             }
             _ => {}
         }
@@ -516,8 +563,9 @@ fn init_database(app: tauri::AppHandle) -> Result<String, String> {
           size INTEGER NOT NULL,
           path TEXT NOT NULL UNIQUE,
           filename TEXT NOT NULL,
-                    source_created_unix_ms INTEGER,
-                    source_created_source TEXT NOT NULL DEFAULT 'unknown',
+          source_created_unix_ms INTEGER,
+          source_created_source TEXT NOT NULL DEFAULT 'unknown',
+          source_modified_unix_ms INTEGER,
           created_at TEXT NOT NULL DEFAULT (datetime('now')),
           updated_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
@@ -537,6 +585,9 @@ fn init_database(app: tauri::AppHandle) -> Result<String, String> {
 
                 CREATE INDEX IF NOT EXISTS idx_duplicate_quarantine_history_file_id
                     ON duplicate_quarantine_history(file_id);
+                CREATE INDEX IF NOT EXISTS idx_duplicate_quarantine_history_active_id
+                    ON duplicate_quarantine_history(id DESC)
+                    WHERE restored_at IS NULL AND purged_at IS NULL;
 
                 CREATE TABLE IF NOT EXISTS containers (
                     id INTEGER PRIMARY KEY,
@@ -556,6 +607,7 @@ fn init_database(app: tauri::AppHandle) -> Result<String, String> {
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_containers_updated_at ON containers(updated_at);
+                CREATE INDEX IF NOT EXISTS idx_containers_type_updated_at ON containers(container_type, updated_at, id);
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_containers_type_source
                     ON containers(container_type, source_path);
                 CREATE INDEX IF NOT EXISTS idx_file_containers_container_id ON file_containers(container_id);
@@ -577,6 +629,7 @@ fn init_database(app: tauri::AppHandle) -> Result<String, String> {
                     name TEXT NOT NULL UNIQUE,
                     created_at TEXT NOT NULL DEFAULT (datetime('now'))
                 );
+                CREATE INDEX IF NOT EXISTS idx_tags_name_nocase ON tags(name COLLATE NOCASE);
 
                 CREATE TABLE IF NOT EXISTS file_tags (
                     file_id INTEGER NOT NULL,
@@ -596,7 +649,9 @@ fn init_database(app: tauri::AppHandle) -> Result<String, String> {
 
                 CREATE INDEX IF NOT EXISTS idx_file_tags_file_id ON file_tags(file_id);
                 CREATE INDEX IF NOT EXISTS idx_file_tags_tag_id ON file_tags(tag_id);
+                CREATE INDEX IF NOT EXISTS idx_file_tags_tag_id_file_id ON file_tags(tag_id, file_id);
                 CREATE INDEX IF NOT EXISTS idx_file_ratings_rating ON file_ratings(rating);
+                CREATE INDEX IF NOT EXISTS idx_file_ratings_rating_file_id ON file_ratings(rating, file_id);
 
                 CREATE TABLE IF NOT EXISTS thumbnails (
                     file_id INTEGER PRIMARY KEY,
@@ -699,12 +754,21 @@ fn ensure_creation_datetime_schema(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|e| format!("failed to add source_created_source to files: {e}"))?;
     }
+    if !file_columns.contains("source_modified_unix_ms") {
+        conn.execute("ALTER TABLE files ADD COLUMN source_modified_unix_ms INTEGER", [])
+            .map_err(|e| format!("failed to add source_modified_unix_ms to files: {e}"))?;
+    }
 
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_files_source_created_unix_ms ON files(source_created_unix_ms)",
         [],
     )
     .map_err(|e| format!("failed to create files source datetime index: {e}"))?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_files_source_modified_unix_ms ON files(source_modified_unix_ms)",
+        [],
+    )
+    .map_err(|e| format!("failed to create files source modified datetime index: {e}"))?;
 
     let mut container_columns = HashSet::new();
     let mut container_stmt = conn
@@ -2318,6 +2382,19 @@ fn thumbnail_data_url_from_path(path: &str) -> Option<String> {
     Some(format!("data:{mime};base64,{}", BASE64_STANDARD.encode(bytes)))
 }
 
+fn thumbnail_data_url_from_path_cached(
+    path: &str,
+    cache: &mut HashMap<String, Option<String>>,
+) -> Option<String> {
+    if let Some(value) = cache.get(path) {
+        return value.clone();
+    }
+
+    let value = thumbnail_data_url_from_path(path);
+    cache.insert(path.to_string(), value.clone());
+    value
+}
+
 fn split_tags_csv(tags_csv: &str) -> Vec<String> {
     tags_csv
         .split(',')
@@ -2446,27 +2523,38 @@ fn path_is_quarantine_path(path: &Path) -> bool {
     })
 }
 
-fn cleanup_quarantine_parent_if_empty(path: &Path) -> Result<(), String> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-
+fn quarantine_parent_if_quarantine(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
     if !path_is_quarantine_path(parent) {
+        return None;
+    }
+    Some(parent.to_path_buf())
+}
+
+fn cleanup_quarantine_directory_if_empty(dir: &Path) -> Result<(), String> {
+    if !path_is_quarantine_path(dir) {
         return Ok(());
     }
 
-    if !parent.exists() {
+    if !dir.exists() {
         return Ok(());
     }
 
-    let mut entries = std::fs::read_dir(parent)
-        .map_err(|e| format!("failed to read quarantine directory {}: {e}", parent.to_string_lossy()))?;
+    let mut entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("failed to read quarantine directory {}: {e}", dir.to_string_lossy()))?;
     if entries.next().is_none() {
-        std::fs::remove_dir(parent)
-            .map_err(|e| format!("failed to remove empty quarantine directory {}: {e}", parent.to_string_lossy()))?;
+        std::fs::remove_dir(dir)
+            .map_err(|e| format!("failed to remove empty quarantine directory {}: {e}", dir.to_string_lossy()))?;
     }
 
     Ok(())
+}
+
+fn cleanup_quarantine_parent_if_empty(path: &Path) -> Result<(), String> {
+    let Some(parent) = quarantine_parent_if_quarantine(path) else {
+        return Ok(());
+    };
+    cleanup_quarantine_directory_if_empty(&parent)
 }
 
 fn mark_existing_active_quarantine_history_resolved(conn: &Connection, file_id: i64) -> Result<(), String> {
@@ -2520,35 +2608,39 @@ fn remove_file_and_orphaned_container(conn: &Connection, file_id: i64) -> Result
         )
         .ok();
 
+    remove_file_and_orphaned_container_with_linked_container(conn, file_id, linked_container_id)
+}
+
+fn remove_file_and_orphaned_container_with_linked_container(
+    conn: &Connection,
+    file_id: i64,
+    linked_container_id: Option<i64>,
+) -> Result<(), String> {
+
+    conn.execute("DELETE FROM file_containers WHERE file_id = ?", [file_id])
+        .map_err(|e| format!("failed to delete file-container link for file {file_id}: {e}"))?;
+
     conn.execute("DELETE FROM files WHERE id = ?", [file_id])
         .map_err(|e| format!("failed to delete file record {file_id}: {e}"))?;
 
     if let Some(container_id) = linked_container_id {
-        let file_link_count = conn
-            .query_row(
-                "SELECT COUNT(1) FROM file_containers WHERE container_id = ?",
-                [container_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(|e| format!("failed to count file links for container {container_id}: {e}"))?;
-        let parent_link_count = conn
-            .query_row(
-                "SELECT COUNT(1) FROM container_children WHERE child_container_id = ?",
-                [container_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(|e| format!("failed to count parent links for container {container_id}: {e}"))?;
-        let child_link_count = conn
-            .query_row(
-                "SELECT COUNT(1) FROM container_children WHERE parent_container_id = ?",
-                [container_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(|e| format!("failed to count child links for container {container_id}: {e}"))?;
-
-        if file_link_count == 0 && parent_link_count == 0 && child_link_count == 0 {
-            let _ = conn.execute("DELETE FROM containers WHERE id = ?", [container_id]);
-        }
+        conn.execute(
+            "
+            DELETE FROM containers
+            WHERE id = ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM file_containers WHERE container_id = ?
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM container_children WHERE child_container_id = ?
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM container_children WHERE parent_container_id = ?
+              )
+            ",
+            params![container_id, container_id, container_id, container_id],
+        )
+        .map_err(|e| format!("failed to delete orphaned container {container_id}: {e}"))?;
     }
 
     Ok(())
@@ -3158,6 +3250,99 @@ fn detect_file_source_created_at(metadata: &std::fs::Metadata) -> FileSourceCrea
     }
 }
 
+fn detect_file_source_modified_at(metadata: &std::fs::Metadata) -> Option<i64> {
+    metadata.modified().ok().and_then(system_time_to_unix_ms)
+}
+
+fn load_existing_file_hints_for_folder(
+    conn: &Connection,
+    folder_path: &str,
+) -> Result<HashMap<String, ExistingFileHint>, String> {
+    let mut stmt = conn
+        .prepare(
+            "
+            SELECT path, size, source_modified_unix_ms
+            FROM files
+            WHERE path LIKE ?
+            ",
+        )
+        .map_err(|e| format!("failed to prepare existing file hint query: {e}"))?;
+
+    let rows = stmt
+        .query_map([format!("{folder_path}%")], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                ExistingFileHint {
+                    size: row.get::<_, i64>(1)?,
+                    source_modified_unix_ms: row.get::<_, Option<i64>>(2)?,
+                },
+            ))
+        })
+        .map_err(|e| format!("failed to query existing file hints: {e}"))?;
+
+    let mut hints = HashMap::new();
+    for row in rows {
+        let (path, hint) = row.map_err(|e| format!("failed to map existing file hint row: {e}"))?;
+        hints.insert(path, hint);
+    }
+
+    Ok(hints)
+}
+
+fn existing_file_matches_unchanged_hint_from_map(
+    hints: &HashMap<String, ExistingFileHint>,
+    path_text: &str,
+    size: i64,
+    source_modified_unix_ms: Option<i64>,
+) -> bool {
+    let Some(source_modified_unix_ms) = source_modified_unix_ms else {
+        return false;
+    };
+
+    let Some(stored) = hints.get(path_text) else {
+        return false;
+    };
+
+    stored.size == size && stored.source_modified_unix_ms == Some(source_modified_unix_ms)
+}
+
+#[cfg(test)]
+fn existing_file_matches_unchanged_hint(
+    conn: &Connection,
+    path_text: &str,
+    size: i64,
+    source_modified_unix_ms: Option<i64>,
+) -> Result<bool, String> {
+    let Some(source_modified_unix_ms) = source_modified_unix_ms else {
+        return Ok(false);
+    };
+
+    let existing = conn
+        .query_row(
+            "
+            SELECT size, source_modified_unix_ms
+            FROM files
+            WHERE path = ?
+            LIMIT 1
+            ",
+            [path_text],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                ))
+            },
+        );
+
+    match existing {
+        Ok((stored_size, stored_modified)) => {
+            Ok(stored_size == size && stored_modified == Some(source_modified_unix_ms))
+        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+        Err(e) => Err(format!("failed to check unchanged file shortcut candidate: {e}")),
+    }
+}
+
 fn to_i64_saturated(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
@@ -3318,6 +3503,14 @@ fn register_folder_blocking(
     let (file_entries, total_files) =
         collect_registration_file_entries(path, &perf_options.discovery_mode)?;
     let discovery_elapsed_ms = elapsed_ms(discovery_started);
+    let existing_file_hints = if matches!(
+        perf_options.unchanged_file_mode,
+        UnchangedFileMode::SkipPathSizeAndModifiedMatch
+    ) {
+        Some(load_existing_file_hints_for_folder(&tx, folder_path)?)
+    } else {
+        None
+    };
 
     let mut result = RegisterResult {
         scanned_files: 0,
@@ -3387,6 +3580,12 @@ fn register_folder_blocking(
         let size_u64 = metadata.len();
         let current_file_path = file_path.to_string_lossy().to_string();
         let source_created = detect_file_source_created_at(&metadata);
+        let source_modified_unix_ms = detect_file_source_modified_at(&metadata);
+        let path_text = current_file_path.clone();
+        let filename = file_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| path_text.clone());
 
         emit_register_progress(
             app,
@@ -3404,6 +3603,39 @@ fn register_folder_blocking(
                 done: false,
             },
         );
+
+        if matches!(
+            perf_options.unchanged_file_mode,
+            UnchangedFileMode::SkipPathSizeAndModifiedMatch
+        ) && existing_file_hints.as_ref().is_some_and(|hints| {
+            existing_file_matches_unchanged_hint_from_map(
+                hints,
+                &path_text,
+                size_i64,
+                source_modified_unix_ms,
+            )
+        })
+        {
+            if result.scanned_files % 25 == 0 || result.scanned_files == total_files {
+                emit_register_progress(
+                    app,
+                    &RegisterProgress {
+                        folder_path: folder_path.to_string(),
+                        total_files,
+                        scanned_files: result.scanned_files,
+                        inserted_files: result.inserted_files,
+                        updated_paths: result.updated_paths,
+                        skipped_files: result.skipped_files,
+                        current_file_path: Some(current_file_path.clone()),
+                        current_file_size_bytes: size_u64,
+                        current_file_processed_bytes: size_u64,
+                        canceled: false,
+                        done: false,
+                    },
+                );
+            }
+            continue;
+        }
 
         let mut last_file_emit_bytes: u64 = 0;
         let mut file_hashed_bytes: u64 = 0;
@@ -3447,22 +3679,16 @@ fn register_folder_blocking(
         };
         result.hashed_bytes = result.hashed_bytes.saturating_add(file_hashed_bytes);
 
-        let path_text = file_path.to_string_lossy().to_string();
-        let filename = file_path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| path_text.clone());
-
         let moved_file_id = find_moved_file_candidate(&tx, &hash, size_i64, &path_text)?;
 
         if let Some(moved_file_id) = moved_file_id {
             tx.execute(
                 "
                 UPDATE files
-                SET path = ?, filename = ?, updated_at = datetime('now')
+                SET path = ?, filename = ?, source_modified_unix_ms = ?, updated_at = datetime('now')
                 WHERE id = ?
                 ",
-                params![path_text, filename, moved_file_id],
+                params![path_text, filename, source_modified_unix_ms, moved_file_id],
             )
             .map_err(|e| format!("failed to update moved file path for id {moved_file_id}: {e}"))?;
 
@@ -3540,8 +3766,16 @@ fn register_folder_blocking(
         let inserted = tx
             .execute(
                 "
-                INSERT OR IGNORE INTO files (hash, size, path, filename, source_created_unix_ms, source_created_source)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT OR IGNORE INTO files (
+                    hash,
+                    size,
+                    path,
+                    filename,
+                    source_created_unix_ms,
+                    source_created_source,
+                    source_modified_unix_ms
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ",
                 params![
                     hash,
@@ -3549,7 +3783,8 @@ fn register_folder_blocking(
                     path_text,
                     filename,
                     source_created.unix_ms,
-                    source_created.source
+                    source_created.source,
+                    source_modified_unix_ms
                 ],
             )
             .map_err(|e| format!("failed to insert file: {e}"))?;
@@ -3670,7 +3905,8 @@ fn register_folder_blocking(
     );
 
     let postprocess_started = Instant::now();
-    if !result.canceled {
+    let should_rebuild_groups = result.inserted_files > 0 || result.updated_paths > 0;
+    if !result.canceled && should_rebuild_groups {
         let grouping = rebuild_image_group_containers(&conn, folder_path)?;
         result.created_group_containers = grouping.created;
         result.updated_group_containers = grouping.updated;
@@ -3707,75 +3943,14 @@ fn list_recent_containers(
     limit: Option<u32>,
 ) -> Result<Vec<ContainerRecord>, String> {
     let conn = open_db(&app)?;
-    let cap = limit.unwrap_or(25).min(250);
-
-    let mut stmt = conn
-        .prepare(
-            "
-                        SELECT
-                            c.id,
-                            c.container_type,
-                            c.display_name,
-                            c.source_path,
-                            c.updated_at,
-                            COALESCE(child_counts.child_count, 0) AS child_count,
-                            CASE
-                                WHEN c.container_type = 'combined' THEN COALESCE(ccm.include_children_in_search, 1)
-                                ELSE NULL
-                            END AS include_children_in_search
-                        FROM containers AS c
-                        LEFT JOIN (
-                            SELECT parent_container_id, COUNT(*) AS child_count
-                            FROM container_children
-                            GROUP BY parent_container_id
-                        ) AS child_counts ON child_counts.parent_container_id = c.id
-                        LEFT JOIN combined_container_meta ccm ON ccm.container_id = c.id
-                        LEFT JOIN (
-                            SELECT container_id, COUNT(*) AS slot_count
-                            FROM container_thumbnails
-                            GROUP BY container_id
-                        ) AS thumb_counts ON thumb_counts.container_id = c.id
-                        WHERE c.container_type != 'archive_virtual'
-                        ORDER BY
-                            CASE
-                                WHEN c.container_type = 'archive' AND COALESCE(thumb_counts.slot_count, 0) < 16 THEN 0
-                                ELSE 1
-                            END ASC,
-                            c.updated_at DESC,
-                            c.id DESC
-            LIMIT ?
-            ",
-        )
-        .map_err(|e| format!("failed to prepare container list query: {e}"))?;
-
-    let rows = stmt
-        .query_map([cap], |row| {
-            Ok(ContainerRecord {
-                id: row.get(0)?,
-                container_type: row.get(1)?,
-                display_name: row.get(2)?,
-                source_path: row.get(3)?,
-                updated_at: row.get(4)?,
-                child_count: row.get(5)?,
-                include_children_in_search: row.get::<_, Option<i64>>(6)?.map(|v| v != 0),
-            })
-        })
-        .map_err(|e| format!("failed to query containers: {e}"))?;
-
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row.map_err(|e| format!("failed to map container row: {e}"))?);
-    }
-
-    Ok(out)
+    list_recent_containers_for_connection(&conn, limit)
 }
 
-#[tauri::command]
-fn list_container_children(
-    app: tauri::AppHandle,
-    container_id: i64,
-) -> Result<Vec<ContainerChildRecord>, String> {
-    let conn = open_db(&app)?;
+fn list_recent_containers_for_connection(
+    conn: &Connection,
+    limit: Option<u32>,
+) -> Result<Vec<ContainerRecord>, String> {
+    let cap = limit.unwrap_or(25).min(250);
 
     let mut stmt = conn
         .prepare(
@@ -3786,18 +3961,128 @@ fn list_container_children(
                 c.display_name,
                 c.source_path,
                 c.updated_at,
-                COALESCE(child_counts.child_count, 0) AS child_count,
+                CASE
+                    WHEN c.container_type = 'combined' THEN COALESCE(ccm.include_children_in_search, 1)
+                    ELSE NULL
+                END AS include_children_in_search
+            FROM containers AS c
+            LEFT JOIN combined_container_meta ccm ON ccm.container_id = c.id
+            WHERE c.container_type != 'archive_virtual'
+            ORDER BY
+                CASE
+                    WHEN c.container_type = 'archive'
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM container_thumbnails ct
+                            WHERE ct.container_id = c.id
+                            LIMIT 1 OFFSET 15
+                        )
+                    THEN 0
+                    ELSE 1
+                END ASC,
+                c.updated_at DESC,
+                c.id DESC
+            LIMIT ?
+            ",
+        )
+        .map_err(|e| format!("failed to prepare container list query: {e}"))?;
+
+    let rows = stmt
+        .query_map([cap], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+            ))
+        })
+        .map_err(|e| format!("failed to query containers: {e}"))?;
+
+    let mut base_rows: Vec<(i64, String, String, String, String, Option<i64>)> = Vec::new();
+    for row in rows {
+        base_rows.push(row.map_err(|e| format!("failed to map container row: {e}"))?);
+    }
+
+    if base_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let placeholders = vec!["?"; base_rows.len()].join(",");
+    let count_sql = format!(
+        "
+        SELECT parent_container_id, COUNT(*) AS child_count
+        FROM container_children
+        WHERE parent_container_id IN ({placeholders})
+        GROUP BY parent_container_id
+        "
+    );
+    let count_params: Vec<Value> = base_rows.iter().map(|(id, ..)| Value::Integer(*id)).collect();
+    let mut count_stmt = conn
+        .prepare(&count_sql)
+        .map_err(|e| format!("failed to prepare recent-container child-count query: {e}"))?;
+    let count_rows = count_stmt
+        .query_map(params_from_iter(count_params.iter()), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|e| format!("failed to query recent-container child counts: {e}"))?;
+
+    let mut child_count_by_id: HashMap<i64, i64> = HashMap::new();
+    for row in count_rows {
+        let (container_id, child_count) =
+            row.map_err(|e| format!("failed to map recent-container child-count row: {e}"))?;
+        child_count_by_id.insert(container_id, child_count);
+    }
+
+    let out = base_rows
+        .into_iter()
+        .map(
+            |(id, container_type, display_name, source_path, updated_at, include_children)| {
+                ContainerRecord {
+                    id,
+                    container_type,
+                    display_name,
+                    source_path,
+                    updated_at,
+                    child_count: child_count_by_id.get(&id).copied().unwrap_or(0),
+                    include_children_in_search: include_children.map(|v| v != 0),
+                }
+            },
+        )
+        .collect();
+
+    Ok(out)
+}
+
+#[tauri::command]
+fn list_container_children(
+    app: tauri::AppHandle,
+    container_id: i64,
+) -> Result<Vec<ContainerChildRecord>, String> {
+    let conn = open_db(&app)?;
+    list_container_children_for_connection(&conn, container_id)
+}
+
+fn list_container_children_for_connection(
+    conn: &Connection,
+    container_id: i64,
+) -> Result<Vec<ContainerChildRecord>, String> {
+    let mut stmt = conn
+        .prepare(
+            "
+            SELECT
+                c.id,
+                c.container_type,
+                c.display_name,
+                c.source_path,
+                c.updated_at,
                 CASE
                     WHEN c.container_type = 'combined' THEN COALESCE(ccm.include_children_in_search, 1)
                     ELSE NULL
                 END AS include_children_in_search
             FROM container_children cc
             INNER JOIN containers c ON c.id = cc.child_container_id
-            LEFT JOIN (
-                SELECT parent_container_id, COUNT(*) AS child_count
-                FROM container_children
-                GROUP BY parent_container_id
-            ) AS child_counts ON child_counts.parent_container_id = c.id
             LEFT JOIN combined_container_meta ccm ON ccm.container_id = c.id
             WHERE cc.parent_container_id = ?
             ORDER BY
@@ -3811,22 +4096,68 @@ fn list_container_children(
 
     let rows = stmt
         .query_map([container_id], |row| {
-            Ok(ContainerChildRecord {
-                id: row.get(0)?,
-                container_type: row.get(1)?,
-                display_name: row.get(2)?,
-                source_path: row.get(3)?,
-                updated_at: row.get(4)?,
-                child_count: row.get(5)?,
-                include_children_in_search: row.get::<_, Option<i64>>(6)?.map(|v| v != 0),
-            })
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+            ))
         })
         .map_err(|e| format!("failed to query child containers: {e}"))?;
 
-    let mut out = Vec::new();
+    let mut base_rows: Vec<(i64, String, String, String, String, Option<i64>)> = Vec::new();
     for row in rows {
-        out.push(row.map_err(|e| format!("failed to map child container row: {e}"))?);
+        base_rows.push(row.map_err(|e| format!("failed to map child container row: {e}"))?);
     }
+
+    if base_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let placeholders = vec!["?"; base_rows.len()].join(",");
+    let count_sql = format!(
+        "
+        SELECT parent_container_id, COUNT(*) AS child_count
+        FROM container_children
+        WHERE parent_container_id IN ({placeholders})
+        GROUP BY parent_container_id
+        "
+    );
+    let count_params: Vec<Value> = base_rows.iter().map(|(id, ..)| Value::Integer(*id)).collect();
+    let mut count_stmt = conn
+        .prepare(&count_sql)
+        .map_err(|e| format!("failed to prepare child-container count query: {e}"))?;
+    let count_rows = count_stmt
+        .query_map(params_from_iter(count_params.iter()), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|e| format!("failed to query child-container counts: {e}"))?;
+
+    let mut child_count_by_id: HashMap<i64, i64> = HashMap::new();
+    for row in count_rows {
+        let (container_id, child_count) =
+            row.map_err(|e| format!("failed to map child-container count row: {e}"))?;
+        child_count_by_id.insert(container_id, child_count);
+    }
+
+    let out = base_rows
+        .into_iter()
+        .map(
+            |(id, container_type, display_name, source_path, updated_at, include_children)| {
+                ContainerChildRecord {
+                    id,
+                    container_type,
+                    display_name,
+                    source_path,
+                    updated_at,
+                    child_count: child_count_by_id.get(&id).copied().unwrap_or(0),
+                    include_children_in_search: include_children.map(|v| v != 0),
+                }
+            },
+        )
+        .collect();
 
     Ok(out)
 }
@@ -3852,12 +4183,16 @@ fn list_container_thumbnails(
         )
         .map_err(|e| format!("failed to prepare container thumbnails query: {e}"))?;
 
+    let mut thumbnail_cache: HashMap<String, Option<String>> = HashMap::new();
     let rows = stmt
         .query_map(params![container_id, cap], |row| {
             let path: String = row.get(1)?;
             Ok(ContainerThumbnailRecord {
                 slot_index: row.get(0)?,
-                thumbnail_data_url: thumbnail_data_url_from_path(&path),
+                thumbnail_data_url: thumbnail_data_url_from_path_cached(
+                    &path,
+                    &mut thumbnail_cache,
+                ),
                 thumbnail_path: path,
             })
         })
@@ -4253,14 +4588,20 @@ fn cancel_register(register_control: tauri::State<'_, RegisterControl>) -> Resul
 #[tauri::command]
 fn list_recent_files(app: tauri::AppHandle, limit: Option<u32>) -> Result<Vec<FileRecord>, String> {
     let conn = open_db(&app)?;
+    list_recent_files_for_connection(&conn, limit)
+}
+
+fn list_recent_files_for_connection(
+    conn: &Connection,
+    limit: Option<u32>,
+) -> Result<Vec<FileRecord>, String> {
     let cap = limit.unwrap_or(20).min(200);
 
     let mut stmt = conn
         .prepare(
             "
-            SELECT f.id, f.path, f.filename, f.hash, f.size, f.created_at, f.source_created_unix_ms, t.thumbnail_path
+            SELECT f.id, f.path, f.filename, f.hash, f.size, f.created_at, f.source_created_unix_ms
             FROM files f
-            LEFT JOIN thumbnails t ON t.file_id = f.id
             ORDER BY f.updated_at DESC, f.id DESC
             LIMIT ?
             ",
@@ -4269,26 +4610,73 @@ fn list_recent_files(app: tauri::AppHandle, limit: Option<u32>) -> Result<Vec<Fi
 
     let rows = stmt
         .query_map([cap], |row| {
-            Ok(FileRecord {
-                id: row.get(0)?,
-                path: row.get(1)?,
-                filename: row.get(2)?,
-                hash: row.get(3)?,
-                size: row.get(4)?,
-                created_at: row.get(5)?,
-                source_created_unix_ms: row.get(6)?,
-                thumbnail_path: row.get(7)?,
-                thumbnail_data_url: row
-                    .get::<_, Option<String>>(7)?
-                    .and_then(|p| thumbnail_data_url_from_path(&p)),
-            })
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+            ))
         })
         .map_err(|e| format!("failed to query files: {e}"))?;
 
-    let mut out = Vec::new();
+    let mut base_rows: Vec<(i64, String, String, String, i64, String, Option<i64>)> = Vec::new();
     for row in rows {
-        out.push(row.map_err(|e| format!("failed to map row: {e}"))?);
+        base_rows.push(row.map_err(|e| format!("failed to map row: {e}"))?);
     }
+
+    if base_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let placeholders = vec!["?"; base_rows.len()].join(",");
+    let thumb_sql = format!(
+        "
+        SELECT file_id, thumbnail_path
+        FROM thumbnails
+        WHERE file_id IN ({placeholders})
+        "
+    );
+    let thumb_params: Vec<Value> = base_rows.iter().map(|(id, ..)| Value::Integer(*id)).collect();
+    let mut thumb_stmt = conn
+        .prepare(&thumb_sql)
+        .map_err(|e| format!("failed to prepare recent-file thumbnail lookup query: {e}"))?;
+    let thumb_rows = thumb_stmt
+        .query_map(params_from_iter(thumb_params.iter()), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| format!("failed to query recent-file thumbnails: {e}"))?;
+
+    let mut thumbnail_by_file_id: HashMap<i64, String> = HashMap::new();
+    for row in thumb_rows {
+        let (file_id, thumbnail_path) =
+            row.map_err(|e| format!("failed to map recent-file thumbnail row: {e}"))?;
+        thumbnail_by_file_id.insert(file_id, thumbnail_path);
+    }
+
+    let mut thumbnail_cache: HashMap<String, Option<String>> = HashMap::new();
+    let out = base_rows
+        .into_iter()
+        .map(|(id, path, filename, hash, size, created_at, source_created_unix_ms)| {
+            let thumbnail_path = thumbnail_by_file_id.get(&id).cloned();
+            FileRecord {
+                id,
+                path,
+                filename,
+                hash,
+                size,
+                created_at,
+                source_created_unix_ms,
+                thumbnail_path: thumbnail_path.clone(),
+                thumbnail_data_url: thumbnail_path.as_deref().and_then(|p| {
+                    thumbnail_data_url_from_path_cached(p, &mut thumbnail_cache)
+                }),
+            }
+        })
+        .collect();
+
     Ok(out)
 }
 
@@ -4303,6 +4691,7 @@ fn search_files_for_connection(
     limit: Option<u32>,
 ) -> Result<Vec<FileRecord>, String> {
     let cap = limit.unwrap_or(100).min(500);
+    let use_rating_filter = min_rating.is_some();
 
     let path_pattern = path_query
         .map(|s| s.trim().to_string())
@@ -4327,17 +4716,95 @@ fn search_files_for_connection(
         None => None,
     };
 
+    let tag_only_query = tag_id.is_some()
+        && !use_rating_filter
+        && path_pattern.is_none()
+        && filename_pattern.is_none()
+        && created_after_unix_ms.is_none()
+        && created_before_unix_ms.is_none();
+    let mut base_rows: Vec<(i64, String, String, String, i64, String, Option<i64>)> =
+        if let Some(tag_id) = tag_id.filter(|_| tag_only_query) {
+            let scan_limit = i64::from(cap) + i64::from(cap) / 6;
+            let mut stmt = conn
+                .prepare(
+                    "
+                    SELECT
+                        f.id,
+                        f.path,
+                        f.filename,
+                        f.hash,
+                        f.size,
+                        f.created_at,
+                        f.source_created_unix_ms
+                    FROM (
+                        SELECT id, path, filename, hash, size, created_at, source_created_unix_ms, updated_at
+                        FROM files INDEXED BY idx_files_updated_at
+                        ORDER BY updated_at DESC, id DESC
+                        LIMIT ?
+                    ) f
+                    WHERE EXISTS (
+                        SELECT 1
+                        FROM file_tags ft
+                        WHERE ft.file_id = f.id AND ft.tag_id = ?
+                    )
+                    ORDER BY f.updated_at DESC, f.id DESC
+                    LIMIT ?
+                    ",
+                )
+                .map_err(|e| format!("failed to prepare ordered tag search query: {e}"))?;
+
+            let rows = stmt
+                .query_map(
+                    params![scan_limit, tag_id, i64::from(cap)],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, i64>(4)?,
+                            row.get::<_, String>(5)?,
+                            row.get::<_, Option<i64>>(6)?,
+                        ))
+                    },
+                )
+                .map_err(|e| format!("failed to query ordered tag search results: {e}"))?;
+            let mut rows_out = Vec::new();
+            for row in rows {
+                rows_out.push(
+                    row.map_err(|e| format!("failed to map ordered tag search row: {e}"))?,
+                );
+            }
+            rows_out
+        } else {
+            Vec::new()
+        };
+
     let mut sql = String::from(
         "
-        SELECT f.id, f.path, f.filename, f.hash, f.size, f.created_at, f.source_created_unix_ms, t.thumbnail_path
+        SELECT f.id, f.path, f.filename, f.hash, f.size, f.created_at, f.source_created_unix_ms
         FROM files f
-        LEFT JOIN file_ratings fr ON fr.file_id = f.id
-        LEFT JOIN thumbnails t ON t.file_id = f.id
-        WHERE 1=1
         ",
     );
+    if use_rating_filter {
+        sql.push_str(
+            " INNER JOIN file_ratings fr_filter ON fr_filter.file_id = f.id AND fr_filter.rating >= ? ",
+        );
+    }
+    if tag_id.is_some() {
+        sql.push_str(
+            " INNER JOIN file_tags ft_filter ON ft_filter.file_id = f.id AND ft_filter.tag_id = ? ",
+        );
+    }
+    sql.push_str(" WHERE 1=1 ");
     let mut sql_params: Vec<Value> = Vec::new();
 
+    if let Some(min_rating) = min_rating {
+        sql_params.push(Value::Integer(min_rating));
+    }
+    if let Some(tag_id) = tag_id {
+        sql_params.push(Value::Integer(tag_id));
+    }
     if let Some(pattern) = path_pattern {
         sql.push_str(" AND f.path LIKE ?");
         sql_params.push(Value::Text(pattern));
@@ -4345,14 +4812,6 @@ fn search_files_for_connection(
     if let Some(pattern) = filename_pattern {
         sql.push_str(" AND f.filename LIKE ?");
         sql_params.push(Value::Text(pattern));
-    }
-    if let Some(tag_id) = tag_id {
-        sql.push_str(" AND EXISTS (SELECT 1 FROM file_tags ft WHERE ft.file_id = f.id AND ft.tag_id = ?)");
-        sql_params.push(Value::Integer(tag_id));
-    }
-    if let Some(min_rating) = min_rating {
-        sql.push_str(" AND fr.rating >= ?");
-        sql_params.push(Value::Integer(min_rating));
     }
     if let Some(created_after) = created_after_unix_ms {
         sql.push_str(
@@ -4370,32 +4829,81 @@ fn search_files_for_connection(
     sql.push_str(" ORDER BY f.updated_at DESC, f.id DESC LIMIT ?");
     sql_params.push(Value::Integer(i64::from(cap)));
 
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|e| format!("failed to prepare search query: {e}"))?;
+    if base_rows.len() < cap as usize {
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("failed to prepare search query: {e}"))?;
 
-    let rows = stmt
-        .query_map(params_from_iter(sql_params.iter()), |row| {
-            Ok(FileRecord {
-                id: row.get(0)?,
-                path: row.get(1)?,
-                filename: row.get(2)?,
-                hash: row.get(3)?,
-                size: row.get(4)?,
-                created_at: row.get(5)?,
-                source_created_unix_ms: row.get(6)?,
-                thumbnail_path: row.get(7)?,
-                thumbnail_data_url: row
-                    .get::<_, Option<String>>(7)?
-                    .and_then(|p| thumbnail_data_url_from_path(&p)),
+        let rows = stmt
+            .query_map(params_from_iter(sql_params.iter()), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                ))
             })
-        })
-        .map_err(|e| format!("failed to query search results: {e}"))?;
+            .map_err(|e| format!("failed to query search results: {e}"))?;
 
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row.map_err(|e| format!("failed to map search row: {e}"))?);
+        base_rows.clear();
+        for row in rows {
+            base_rows.push(row.map_err(|e| format!("failed to map search row: {e}"))?);
+        }
     }
+
+    if base_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let placeholders = vec!["?"; base_rows.len()].join(",");
+    let thumb_sql = format!(
+        "
+        SELECT file_id, thumbnail_path
+        FROM thumbnails
+        WHERE file_id IN ({placeholders})
+        "
+    );
+    let thumb_params: Vec<Value> = base_rows.iter().map(|(id, ..)| Value::Integer(*id)).collect();
+    let mut thumb_stmt = conn
+        .prepare(&thumb_sql)
+        .map_err(|e| format!("failed to prepare thumbnail lookup query: {e}"))?;
+    let thumb_rows = thumb_stmt
+        .query_map(params_from_iter(thumb_params.iter()), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| format!("failed to query thumbnails for search rows: {e}"))?;
+
+    let mut thumbnail_by_file_id: HashMap<i64, String> = HashMap::new();
+    for row in thumb_rows {
+        let (file_id, thumbnail_path) =
+            row.map_err(|e| format!("failed to map thumbnail lookup row: {e}"))?;
+        thumbnail_by_file_id.insert(file_id, thumbnail_path);
+    }
+
+    let mut thumbnail_cache: HashMap<String, Option<String>> = HashMap::new();
+    let out = base_rows
+        .into_iter()
+        .map(|(id, path, filename, hash, size, created_at, source_created_unix_ms)| {
+            let thumbnail_path = thumbnail_by_file_id.get(&id).cloned();
+            FileRecord {
+                id,
+                path,
+                filename,
+                hash,
+                size,
+                created_at,
+                source_created_unix_ms,
+                thumbnail_data_url: thumbnail_path.as_deref().and_then(|p| {
+                    thumbnail_data_url_from_path_cached(p, &mut thumbnail_cache)
+                }),
+                thumbnail_path,
+            }
+        })
+        .collect();
+
     Ok(out)
 }
 
@@ -4428,38 +4936,22 @@ fn list_duplicate_groups_for_connection(
     group_cap: u32,
     file_cap: u32,
 ) -> Result<Vec<DuplicateGroupRecord>, String> {
-    let mut group_stmt = conn
+    let mut groups_and_files_stmt = conn
         .prepare(
             "
-            SELECT hash, size, COUNT(1) AS file_count
-            FROM files
-            GROUP BY hash, size
-            HAVING COUNT(1) > 1
-            ORDER BY file_count DESC, MAX(updated_at) DESC, hash ASC
-            LIMIT ?
-            ",
-        )
-        .map_err(|e| format!("failed to prepare duplicate group query: {e}"))?;
-
-    let group_rows = group_stmt
-        .query_map([group_cap], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })
-        .map_err(|e| format!("failed to query duplicate groups: {e}"))?;
-
-    let mut groups = Vec::new();
-
-    for group_row in group_rows {
-        let (hash, size, file_count) =
-            group_row.map_err(|e| format!("failed to map duplicate group row: {e}"))?;
-
-        let mut file_stmt = conn
-            .prepare(
-                "
+            WITH selected_groups AS (
+                SELECT
+                    hash,
+                    size,
+                    COUNT(1) AS file_count,
+                    MAX(updated_at) AS latest_updated_at
+                FROM files INDEXED BY idx_files_hash_size
+                GROUP BY hash, size
+                HAVING COUNT(1) > 1
+                ORDER BY file_count DESC, latest_updated_at DESC, hash ASC
+                LIMIT ?1
+            ),
+            ranked_files AS (
                 SELECT
                     f.id,
                     f.path,
@@ -4468,60 +4960,97 @@ fn list_duplicate_groups_for_connection(
                     f.size,
                     f.created_at,
                     f.source_created_unix_ms,
-                    t.thumbnail_path,
-                    fr.rating,
-                    COALESCE((
-                        SELECT group_concat(tag_name, ',')
-                        FROM (
-                            SELECT tg.name AS tag_name
-                            FROM file_tags ft
-                            INNER JOIN tags tg ON tg.id = ft.tag_id
-                            WHERE ft.file_id = f.id
-                            ORDER BY tg.name ASC
-                        )
-                    ), '') AS tags_csv
-                FROM files f
-                LEFT JOIN thumbnails t ON t.file_id = f.id
-                LEFT JOIN file_ratings fr ON fr.file_id = f.id
-                WHERE f.hash = ?1 AND f.size = ?2
-                ORDER BY f.updated_at DESC, f.id DESC
-                LIMIT ?3
-                ",
+                    ROW_NUMBER() OVER (
+                        PARTITION BY f.hash, f.size
+                        ORDER BY f.updated_at DESC, f.id DESC
+                    ) AS file_rank
+                FROM files f INDEXED BY idx_files_hash_size
+                INNER JOIN selected_groups sg
+                    ON sg.hash = f.hash
+                   AND sg.size = f.size
             )
-            .map_err(|e| format!("failed to prepare duplicate file query: {e}"))?;
+            SELECT
+                sg.hash,
+                sg.size,
+                sg.file_count,
+                rf.id,
+                rf.path,
+                rf.filename,
+                rf.created_at,
+                rf.source_created_unix_ms,
+                t.thumbnail_path,
+                fr.rating,
+                COALESCE((
+                    SELECT group_concat(tag_name, ',')
+                    FROM (
+                        SELECT tg.name AS tag_name
+                        FROM file_tags ft
+                        INNER JOIN tags tg ON tg.id = ft.tag_id
+                        WHERE ft.file_id = rf.id
+                        ORDER BY tg.name ASC
+                    )
+                ), '') AS tags_csv
+            FROM selected_groups sg
+            INNER JOIN ranked_files rf
+                ON rf.hash = sg.hash
+               AND rf.size = sg.size
+               AND rf.file_rank <= ?2
+            LEFT JOIN thumbnails t ON t.file_id = rf.id
+            LEFT JOIN file_ratings fr ON fr.file_id = rf.id
+            ORDER BY
+                sg.file_count DESC,
+                sg.latest_updated_at DESC,
+                sg.hash ASC,
+                rf.file_rank ASC
+            ",
+        )
+        .map_err(|e| format!("failed to prepare duplicate groups-and-files query: {e}"))?;
 
-        let file_rows = file_stmt
-            .query_map(params![hash, size, file_cap], |row| {
-                let thumbnail_path: Option<String> = row.get(7)?;
-                let tags_csv: String = row.get(9)?;
-                Ok(DuplicateFileRecord {
-                    id: row.get(0)?,
-                    path: row.get(1)?,
-                    filename: row.get(2)?,
-                    hash: row.get(3)?,
-                    size: row.get(4)?,
-                    created_at: row.get(5)?,
-                    source_created_unix_ms: row.get(6)?,
+    let mut thumbnail_cache: HashMap<String, Option<String>> = HashMap::new();
+    let rows = groups_and_files_stmt
+        .query_map(params![group_cap, file_cap], |row| {
+            let thumbnail_path: Option<String> = row.get(8)?;
+            let tags_csv: String = row.get(10)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                DuplicateFileRecord {
+                    id: row.get(3)?,
+                    path: row.get(4)?,
+                    filename: row.get(5)?,
+                    hash: row.get(0)?,
+                    size: row.get(1)?,
+                    created_at: row.get(6)?,
+                    source_created_unix_ms: row.get(7)?,
                     thumbnail_path: thumbnail_path.clone(),
                     thumbnail_data_url: thumbnail_path
                         .as_deref()
-                        .and_then(thumbnail_data_url_from_path),
+                        .and_then(|p| thumbnail_data_url_from_path_cached(p, &mut thumbnail_cache)),
                     tags: split_tags_csv(&tags_csv),
-                    rating: row.get(8)?,
-                })
-            })
-            .map_err(|e| format!("failed to query duplicate files for hash group: {e}"))?;
+                    rating: row.get(9)?,
+                },
+            ))
+        })
+        .map_err(|e| format!("failed to query duplicate groups and files: {e}"))?;
 
-        let mut files = Vec::new();
-        for file_row in file_rows {
-            files.push(file_row.map_err(|e| format!("failed to map duplicate file row: {e}"))?);
+    let mut groups: Vec<DuplicateGroupRecord> = Vec::new();
+    for row in rows {
+        let (hash, size, file_count, file_record) =
+            row.map_err(|e| format!("failed to map duplicate group file row: {e}"))?;
+
+        if let Some(existing_group) = groups.last_mut() {
+            if existing_group.hash == hash && existing_group.size == size {
+                existing_group.files.push(file_record);
+                continue;
+            }
         }
 
         groups.push(DuplicateGroupRecord {
             hash,
             size,
             file_count,
-            files,
+            files: vec![file_record],
         });
     }
 
@@ -4693,6 +5222,13 @@ fn quarantine_duplicate_file(app: tauri::AppHandle, file_id: i64) -> Result<Dupl
 #[tauri::command]
 fn list_quarantined_duplicates(app: tauri::AppHandle, limit: Option<u32>) -> Result<Vec<QuarantinedDuplicateRecord>, String> {
     let conn = open_db(&app)?;
+    list_quarantined_duplicates_for_connection(&conn, limit)
+}
+
+fn list_quarantined_duplicates_for_connection(
+    conn: &Connection,
+    limit: Option<u32>,
+) -> Result<Vec<QuarantinedDuplicateRecord>, String> {
     let cap = limit.unwrap_or(200).min(1000);
 
     let mut stmt = conn
@@ -4705,11 +5241,9 @@ fn list_quarantined_duplicates(app: tauri::AppHandle, limit: Option<u32>) -> Res
                 f.size,
                 q.original_path,
                 q.quarantine_path,
-                q.quarantined_at,
-                t.thumbnail_path
+                q.quarantined_at
             FROM duplicate_quarantine_history q
             INNER JOIN files f ON f.id = q.file_id
-            LEFT JOIN thumbnails t ON t.file_id = q.file_id
             WHERE q.restored_at IS NULL AND q.purged_at IS NULL
             ORDER BY q.id DESC
             LIMIT ?
@@ -4719,24 +5253,74 @@ fn list_quarantined_duplicates(app: tauri::AppHandle, limit: Option<u32>) -> Res
 
     let rows = stmt
         .query_map([cap], |row| {
-            let thumb_path: Option<String> = row.get(7)?;
-            Ok(QuarantinedDuplicateRecord {
-                file_id: row.get(0)?,
-                filename: row.get(1)?,
-                hash: row.get(2)?,
-                size: row.get(3)?,
-                original_path: row.get(4)?,
-                quarantine_path: row.get(5)?,
-                quarantined_at: row.get(6)?,
-                thumbnail_data_url: thumb_path.as_deref().and_then(thumbnail_data_url_from_path),
-            })
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
         })
         .map_err(|e| format!("failed to query quarantined duplicates: {e}"))?;
 
-    let mut out = Vec::new();
+    let mut base_rows: Vec<(i64, String, String, i64, String, String, String)> = Vec::new();
     for row in rows {
-        out.push(row.map_err(|e| format!("failed to map quarantined duplicate row: {e}"))?);
+        base_rows.push(row.map_err(|e| format!("failed to map quarantined duplicate row: {e}"))?);
     }
+
+    if base_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let placeholders = vec!["?"; base_rows.len()].join(",");
+    let thumb_sql = format!(
+        "
+        SELECT file_id, thumbnail_path
+        FROM thumbnails
+        WHERE file_id IN ({placeholders})
+        "
+    );
+    let thumb_params: Vec<Value> = base_rows.iter().map(|(file_id, ..)| Value::Integer(*file_id)).collect();
+    let mut thumb_stmt = conn
+        .prepare(&thumb_sql)
+        .map_err(|e| format!("failed to prepare quarantined duplicate thumbnail query: {e}"))?;
+    let thumb_rows = thumb_stmt
+        .query_map(params_from_iter(thumb_params.iter()), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| format!("failed to query quarantined duplicate thumbnails: {e}"))?;
+
+    let mut thumbnail_by_file_id: HashMap<i64, String> = HashMap::new();
+    for row in thumb_rows {
+        let (file_id, thumbnail_path) = row
+            .map_err(|e| format!("failed to map quarantined duplicate thumbnail row: {e}"))?;
+        thumbnail_by_file_id.insert(file_id, thumbnail_path);
+    }
+
+    let mut thumbnail_cache: HashMap<String, Option<String>> = HashMap::new();
+    let out = base_rows
+        .into_iter()
+        .map(
+            |(file_id, filename, hash, size, original_path, quarantine_path, quarantined_at)| {
+                let thumb_path = thumbnail_by_file_id.get(&file_id).cloned();
+                QuarantinedDuplicateRecord {
+                    file_id,
+                    filename,
+                    hash,
+                    size,
+                    original_path,
+                    quarantine_path,
+                    quarantined_at,
+                    thumbnail_data_url: thumb_path.as_deref().and_then(|p| {
+                        thumbnail_data_url_from_path_cached(p, &mut thumbnail_cache)
+                    }),
+                }
+            },
+        )
+        .collect();
+
     Ok(out)
 }
 
@@ -4784,11 +5368,54 @@ fn undo_quarantined_duplicate(app: tauri::AppHandle, file_id: i64) -> Result<Dup
 #[tauri::command]
 fn purge_quarantined_duplicate(app: tauri::AppHandle, file_id: i64) -> Result<DuplicateActionResult, String> {
     let conn = open_db(&app)?;
+    purge_quarantined_duplicate_for_connection(&conn, file_id)
+}
+
+fn purge_quarantined_duplicate_for_connection(
+    conn: &Connection,
+    file_id: i64,
+) -> Result<DuplicateActionResult, String> {
     let Some((history_id, _, quarantine_path, _)) = active_quarantine_entry(&conn, file_id)? else {
         return Err(format!("file {file_id} has no active quarantine history"));
     };
 
     let (current_path, _, _, _) = duplicate_identity_for_file(&conn, file_id)?;
+    purge_quarantined_duplicate_with_resolved_paths(
+        conn,
+        file_id,
+        history_id,
+        current_path,
+        quarantine_path,
+    )
+}
+
+fn purge_quarantined_duplicate_with_resolved_paths(
+    conn: &Connection,
+    file_id: i64,
+    history_id: i64,
+    current_path: String,
+    quarantine_path: String,
+) -> Result<DuplicateActionResult, String> {
+    purge_quarantined_duplicate_with_resolved_paths_and_container(
+        conn,
+        file_id,
+        history_id,
+        current_path,
+        quarantine_path,
+        None,
+        true,
+    )
+}
+
+fn purge_quarantined_duplicate_with_resolved_paths_and_container(
+    conn: &Connection,
+    file_id: i64,
+    history_id: i64,
+    current_path: String,
+    quarantine_path: String,
+    linked_container_id: Option<i64>,
+    cleanup_quarantine_parent: bool,
+) -> Result<DuplicateActionResult, String> {
     if current_path != quarantine_path {
         return Err(format!(
             "file {file_id} is no longer at the active quarantine path; current path: {current_path}"
@@ -4796,13 +5423,23 @@ fn purge_quarantined_duplicate(app: tauri::AppHandle, file_id: i64) -> Result<Du
     }
 
     let current = PathBuf::from(&current_path);
-    if current.exists() {
-        std::fs::remove_file(&current)
-            .map_err(|e| format!("failed to purge quarantined file {}: {e}", current.to_string_lossy()))?;
+    if let Err(err) = std::fs::remove_file(&current) {
+        if err.kind() != ErrorKind::NotFound {
+            return Err(format!(
+                "failed to purge quarantined file {}: {err}",
+                current.to_string_lossy()
+            ));
+        }
     }
-    cleanup_quarantine_parent_if_empty(&current)?;
+    if cleanup_quarantine_parent {
+        cleanup_quarantine_parent_if_empty(&current)?;
+    }
 
-    remove_file_and_orphaned_container(&conn, file_id)?;
+    if let Some(container_id) = linked_container_id {
+        remove_file_and_orphaned_container_with_linked_container(&conn, file_id, Some(container_id))?;
+    } else {
+        remove_file_and_orphaned_container(&conn, file_id)?;
+    }
     conn.execute(
         "UPDATE duplicate_quarantine_history SET purged_at = datetime('now') WHERE id = ?",
         [history_id],
@@ -4820,97 +5457,126 @@ fn purge_quarantined_duplicate(app: tauri::AppHandle, file_id: i64) -> Result<Du
 #[tauri::command]
 fn get_duplicate_overview(app: tauri::AppHandle) -> Result<DuplicateOverview, String> {
     let conn = open_db(&app)?;
+    get_duplicate_overview_for_connection(&conn)
+}
 
-    let total_files = conn
-        .query_row("SELECT COUNT(1) FROM files", [], |row| row.get::<_, i64>(0))
-        .map_err(|e| format!("failed to count files: {e}"))?;
-
-    let duplicate_groups = conn
-        .query_row(
+fn get_duplicate_overview_for_connection(conn: &Connection) -> Result<DuplicateOverview, String> {
+    let mut stmt = conn
+        .prepare(
             "
-            SELECT COUNT(1)
-            FROM (
-                SELECT 1
-                FROM files
-                GROUP BY hash, size
-                HAVING COUNT(1) > 1
-            )
-            ",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(|e| format!("failed to count duplicate groups: {e}"))?;
-
-    let duplicate_files = conn
-        .query_row(
-            "
-            SELECT COALESCE(SUM(group_count), 0)
-            FROM (
+            WITH grouped AS (
                 SELECT COUNT(1) AS group_count
                 FROM files
                 GROUP BY hash, size
-                HAVING COUNT(1) > 1
+            ),
+            dupes AS (
+                SELECT
+                    COALESCE(SUM(group_count), 0) AS total_files,
+                    COALESCE(SUM(CASE WHEN group_count > 1 THEN 1 ELSE 0 END), 0) AS duplicate_groups,
+                    COALESCE(SUM(CASE WHEN group_count > 1 THEN group_count ELSE 0 END), 0) AS duplicate_files
+                FROM grouped
             )
+            SELECT
+                d.total_files,
+                d.duplicate_groups,
+                d.duplicate_files,
+                (
+                    SELECT COUNT(1)
+                    FROM duplicate_quarantine_history
+                    WHERE restored_at IS NULL AND purged_at IS NULL
+                ) AS quarantined_files
+            FROM dupes d
             ",
-            [],
-            |row| row.get::<_, i64>(0),
         )
-        .map_err(|e| format!("failed to count duplicate files: {e}"))?;
+        .map_err(|e| format!("failed to prepare duplicate overview query: {e}"))?;
 
-    let quarantined_files = conn
-        .query_row(
-            "
-            SELECT COUNT(1)
-            FROM duplicate_quarantine_history
-            WHERE restored_at IS NULL AND purged_at IS NULL
-            ",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(|e| format!("failed to count quarantined files: {e}"))?;
+    let overview = stmt
+        .query_row([], |row| {
+            Ok(DuplicateOverview {
+                total_files: row.get(0)?,
+                duplicate_groups: row.get(1)?,
+                duplicate_files: row.get(2)?,
+                quarantined_files: row.get(3)?,
+            })
+        })
+        .map_err(|e| format!("failed to query duplicate overview: {e}"))?;
 
-    Ok(DuplicateOverview {
-        total_files,
-        duplicate_groups,
-        duplicate_files,
-        quarantined_files,
-    })
+    Ok(overview)
 }
 
 #[tauri::command]
 fn purge_all_quarantined_duplicates(app: tauri::AppHandle) -> Result<BulkPurgeResult, String> {
     let conn = open_db(&app)?;
+    purge_all_quarantined_duplicates_for_connection(&conn)
+}
 
+fn purge_all_quarantined_duplicates_for_connection(conn: &Connection) -> Result<BulkPurgeResult, String> {
     let mut stmt = conn
         .prepare(
             "
-            SELECT file_id
-            FROM duplicate_quarantine_history
-            WHERE restored_at IS NULL AND purged_at IS NULL
-            ORDER BY id DESC
+            SELECT q.file_id, q.id, q.quarantine_path, f.path, fc.container_id
+            FROM duplicate_quarantine_history q
+            LEFT JOIN files f ON f.id = q.file_id
+            LEFT JOIN file_containers fc ON fc.file_id = q.file_id
+            WHERE q.restored_at IS NULL AND q.purged_at IS NULL
+            ORDER BY q.id DESC
             ",
         )
         .map_err(|e| format!("failed to prepare active quarantine query: {e}"))?;
 
     let rows = stmt
-        .query_map([], |row| row.get::<_, i64>(0))
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+            ))
+        })
         .map_err(|e| format!("failed to query active quarantine rows: {e}"))?;
 
-    let mut file_ids: Vec<i64> = Vec::new();
+    let mut entries: Vec<(i64, i64, String, Option<String>, Option<i64>)> = Vec::new();
     for row in rows {
-        file_ids.push(row.map_err(|e| format!("failed to map active quarantine row: {e}"))?);
+        entries.push(row.map_err(|e| format!("failed to map active quarantine row: {e}"))?);
     }
 
-    let requested = file_ids.len();
+    let requested = entries.len();
     let mut purged = 0usize;
     let mut failures: Vec<String> = Vec::new();
+    let mut cleanup_dirs: HashSet<PathBuf> = HashSet::new();
 
-    for file_id in file_ids {
-        match purge_quarantined_duplicate(app.clone(), file_id) {
+    for (file_id, history_id, quarantine_path, current_path, linked_container_id) in entries {
+        let Some(current_path) = current_path else {
+            failures.push(format!(
+                "file {file_id}: failed to resolve file {file_id}: Query returned no rows"
+            ));
+            continue;
+        };
+
+        let cleanup_dir = quarantine_parent_if_quarantine(Path::new(&current_path));
+        match purge_quarantined_duplicate_with_resolved_paths_and_container(
+            conn,
+            file_id,
+            history_id,
+            current_path,
+            quarantine_path,
+            linked_container_id,
+            false,
+        ) {
             Ok(_) => {
                 purged += 1;
+                if let Some(dir) = cleanup_dir {
+                    cleanup_dirs.insert(dir);
+                }
             }
             Err(err) => failures.push(format!("file {file_id}: {err}")),
+        }
+    }
+
+    for dir in cleanup_dirs {
+        if let Err(err) = cleanup_quarantine_directory_if_empty(&dir) {
+            failures.push(err);
         }
     }
 
@@ -4953,17 +5619,11 @@ fn search_containers_for_connection(
             c.display_name,
             c.source_path,
             c.updated_at,
-            COALESCE(child_counts.child_count, 0) AS child_count,
             CASE
                 WHEN c.container_type = 'combined' THEN COALESCE(ccm.include_children_in_search, 1)
                 ELSE NULL
             END AS include_children_in_search
         FROM containers AS c
-        LEFT JOIN (
-            SELECT parent_container_id, COUNT(*) AS child_count
-            FROM container_children
-            GROUP BY parent_container_id
-        ) AS child_counts ON child_counts.parent_container_id = c.id
         LEFT JOIN combined_container_meta ccm ON ccm.container_id = c.id
         WHERE 1=1
         ",
@@ -4996,13 +5656,12 @@ fn search_containers_for_connection(
     if respect_child_visibility {
         sql.push_str(
             "
-            AND NOT EXISTS (
-                SELECT 1
+            AND c.id NOT IN (
+                SELECT cc_hidden.child_container_id
                 FROM container_children cc_hidden
                 INNER JOIN containers parent_c ON parent_c.id = cc_hidden.parent_container_id
                 LEFT JOIN combined_container_meta hidden_meta ON hidden_meta.container_id = parent_c.id
-                WHERE cc_hidden.child_container_id = c.id
-                  AND parent_c.container_type = 'combined'
+                WHERE parent_c.container_type = 'combined'
                   AND COALESCE(hidden_meta.include_children_in_search, 1) = 0
             )
             ",
@@ -5018,22 +5677,71 @@ fn search_containers_for_connection(
 
     let rows = stmt
         .query_map(params_from_iter(sql_params.iter()), |row| {
-            Ok(ContainerRecord {
-                id: row.get(0)?,
-                container_type: row.get(1)?,
-                display_name: row.get(2)?,
-                source_path: row.get(3)?,
-                updated_at: row.get(4)?,
-                child_count: row.get(5)?,
-                include_children_in_search: row.get::<_, Option<i64>>(6)?.map(|v| v != 0),
-            })
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+            ))
         })
         .map_err(|e| format!("failed to query container search results: {e}"))?;
 
-    let mut out = Vec::new();
+    let mut base_rows: Vec<(i64, String, String, String, String, Option<i64>)> = Vec::new();
     for row in rows {
-        out.push(row.map_err(|e| format!("failed to map container search row: {e}"))?);
+        base_rows.push(row.map_err(|e| format!("failed to map container search row: {e}"))?);
     }
+
+    if base_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let placeholders = vec!["?"; base_rows.len()].join(",");
+    let count_sql = format!(
+        "
+        SELECT parent_container_id, COUNT(*) AS child_count
+        FROM container_children
+        WHERE parent_container_id IN ({placeholders})
+        GROUP BY parent_container_id
+        "
+    );
+    let count_params: Vec<Value> = base_rows.iter().map(|(id, ..)| Value::Integer(*id)).collect();
+
+    let mut count_stmt = conn
+        .prepare(&count_sql)
+        .map_err(|e| format!("failed to prepare container child-count query: {e}"))?;
+
+    let count_rows = count_stmt
+        .query_map(params_from_iter(count_params.iter()), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|e| format!("failed to query container child counts: {e}"))?;
+
+    let mut child_count_by_id: HashMap<i64, i64> = HashMap::new();
+    for row in count_rows {
+        let (container_id, child_count) =
+            row.map_err(|e| format!("failed to map container child-count row: {e}"))?;
+        child_count_by_id.insert(container_id, child_count);
+    }
+
+    let out = base_rows
+        .into_iter()
+        .map(
+            |(id, container_type, display_name, source_path, updated_at, include_children)| {
+                ContainerRecord {
+                    id,
+                    container_type,
+                    display_name,
+                    source_path,
+                    updated_at,
+                    child_count: child_count_by_id.get(&id).copied().unwrap_or(0),
+                    include_children_in_search: include_children.map(|v| v != 0),
+                }
+            },
+        )
+        .collect();
+
     Ok(out)
 }
 
@@ -5061,14 +5769,12 @@ fn search_containers(
     )
 }
 
-#[tauri::command]
-fn list_containers_for_combining(
-    app: tauri::AppHandle,
+fn list_containers_for_combining_for_connection(
+    conn: &Connection,
     query: Option<String>,
     include_archive_virtual: Option<bool>,
     limit: Option<u32>,
 ) -> Result<Vec<ContainerRecord>, String> {
-    let conn = open_db(&app)?;
     let cap = limit.unwrap_or(300).min(1000);
     let include_virtual = include_archive_virtual.unwrap_or(false);
 
@@ -5077,55 +5783,119 @@ fn list_containers_for_combining(
         .filter(|s| !s.is_empty())
         .map(|s| format!("%{s}%"));
 
+    let mut sql = String::from(
+        "
+        SELECT
+            c.id,
+            c.container_type,
+            c.display_name,
+            c.source_path,
+            c.updated_at,
+            CASE
+                WHEN c.container_type = 'combined' THEN COALESCE(ccm.include_children_in_search, 1)
+                ELSE NULL
+            END AS include_children_in_search
+        FROM containers c
+        LEFT JOIN combined_container_meta ccm ON ccm.container_id = c.id
+        WHERE 1=1
+        ",
+    );
+    let mut sql_params: Vec<Value> = Vec::new();
+
+    if let Some(pattern) = pattern {
+        sql.push_str(" AND (c.display_name LIKE ? OR c.source_path LIKE ?)");
+        sql_params.push(Value::Text(pattern.clone()));
+        sql_params.push(Value::Text(pattern));
+    }
+    if !include_virtual {
+        sql.push_str(" AND c.container_type != 'archive_virtual'");
+    }
+    sql.push_str(" ORDER BY c.updated_at DESC, c.id DESC LIMIT ?");
+    sql_params.push(Value::Integer(i64::from(cap)));
+
     let mut stmt = conn
-        .prepare(
-            "
-            SELECT
-                c.id,
-                c.container_type,
-                c.display_name,
-                c.source_path,
-                c.updated_at,
-                COALESCE(child_counts.child_count, 0) AS child_count,
-                CASE
-                    WHEN c.container_type = 'combined' THEN COALESCE(ccm.include_children_in_search, 1)
-                    ELSE NULL
-                END AS include_children_in_search
-            FROM containers c
-            LEFT JOIN (
-                SELECT parent_container_id, COUNT(*) AS child_count
-                FROM container_children
-                GROUP BY parent_container_id
-            ) AS child_counts ON child_counts.parent_container_id = c.id
-            LEFT JOIN combined_container_meta ccm ON ccm.container_id = c.id
-            WHERE (?1 IS NULL OR c.display_name LIKE ?1 OR c.source_path LIKE ?1)
-              AND (?2 = 1 OR c.container_type != 'archive_virtual')
-            ORDER BY c.updated_at DESC, c.id DESC
-            LIMIT ?3
-            ",
-        )
+        .prepare(&sql)
         .map_err(|e| format!("failed to prepare combine candidate query: {e}"))?;
 
     let rows = stmt
-        .query_map(params![pattern, include_virtual, cap], |row| {
-            Ok(ContainerRecord {
-                id: row.get(0)?,
-                container_type: row.get(1)?,
-                display_name: row.get(2)?,
-                source_path: row.get(3)?,
-                updated_at: row.get(4)?,
-                child_count: row.get(5)?,
-                include_children_in_search: row.get::<_, Option<i64>>(6)?.map(|v| v != 0),
-            })
+        .query_map(params_from_iter(sql_params.iter()), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+            ))
         })
         .map_err(|e| format!("failed to query combine candidates: {e}"))?;
 
-    let mut out = Vec::new();
+    let mut base_rows: Vec<(i64, String, String, String, String, Option<i64>)> = Vec::new();
     for row in rows {
-        out.push(row.map_err(|e| format!("failed to map combine candidate row: {e}"))?);
+        base_rows.push(row.map_err(|e| format!("failed to map combine candidate row: {e}"))?);
     }
 
+    if base_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let placeholders = vec!["?"; base_rows.len()].join(",");
+    let count_sql = format!(
+        "
+        SELECT parent_container_id, COUNT(*) AS child_count
+        FROM container_children
+        WHERE parent_container_id IN ({placeholders})
+        GROUP BY parent_container_id
+        "
+    );
+    let count_params: Vec<Value> = base_rows.iter().map(|(id, ..)| Value::Integer(*id)).collect();
+
+    let mut count_stmt = conn
+        .prepare(&count_sql)
+        .map_err(|e| format!("failed to prepare combine child-count query: {e}"))?;
+
+    let count_rows = count_stmt
+        .query_map(params_from_iter(count_params.iter()), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|e| format!("failed to query combine child counts: {e}"))?;
+
+    let mut child_count_by_id: HashMap<i64, i64> = HashMap::new();
+    for row in count_rows {
+        let (container_id, child_count) =
+            row.map_err(|e| format!("failed to map combine child-count row: {e}"))?;
+        child_count_by_id.insert(container_id, child_count);
+    }
+
+    let out = base_rows
+        .into_iter()
+        .map(
+            |(id, container_type, display_name, source_path, updated_at, include_children)| {
+                ContainerRecord {
+                    id,
+                    container_type,
+                    display_name,
+                    source_path,
+                    updated_at,
+                    child_count: child_count_by_id.get(&id).copied().unwrap_or(0),
+                    include_children_in_search: include_children.map(|v| v != 0),
+                }
+            },
+        )
+        .collect();
+
     Ok(out)
+}
+
+#[tauri::command]
+fn list_containers_for_combining(
+    app: tauri::AppHandle,
+    query: Option<String>,
+    include_archive_virtual: Option<bool>,
+    limit: Option<u32>,
+) -> Result<Vec<ContainerRecord>, String> {
+    let conn = open_db(&app)?;
+    list_containers_for_combining_for_connection(&conn, query, include_archive_virtual, limit)
 }
 
 #[tauri::command]
@@ -5451,6 +6221,42 @@ fn get_file_classification(
     Ok(FileClassification { tags, rating })
 }
 
+fn search_tags_for_connection(conn: &Connection, query: &str) -> Result<Vec<String>, String> {
+    let escaped_query = query
+        .trim()
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let prefix = format!("{escaped_query}%");
+    let mut stmt = conn
+        .prepare(
+            r"
+            SELECT name
+            FROM tags
+            WHERE name COLLATE NOCASE LIKE ?1 ESCAPE '\'
+            ORDER BY name COLLATE NOCASE ASC, name ASC
+            LIMIT 50
+            ",
+        )
+        .map_err(|e| format!("failed to prepare tag search: {e}"))?;
+
+    let rows = stmt
+        .query_map([prefix], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("failed to query tags: {e}"))?;
+
+    let mut tags = Vec::new();
+    for row in rows {
+        tags.push(row.map_err(|e| format!("failed to map tag row: {e}"))?);
+    }
+    Ok(tags)
+}
+
+#[tauri::command]
+fn search_tags(app: tauri::AppHandle, query: String) -> Result<Vec<String>, String> {
+    let conn = open_db(&app)?;
+    search_tags_for_connection(&conn, &query)
+}
+
 #[tauri::command]
 fn save_file_classification(
     app: tauri::AppHandle,
@@ -5566,6 +6372,11 @@ fn execute_registration_benchmark_cli(
                 discovery_mode: options.perf_options.discovery_mode.as_str().to_string(),
                 hash_chunk_kib: u64::try_from(options.perf_options.hash_chunk_bytes / 1024)
                     .unwrap_or(u64::MAX),
+                unchanged_file_mode: options
+                    .perf_options
+                    .unchanged_file_mode
+                    .as_str()
+                    .to_string(),
                 wall_elapsed_ms: elapsed_ms(run_started),
                 result,
             });
@@ -5581,6 +6392,11 @@ fn execute_registration_benchmark_cli(
         discovery_mode: options.perf_options.discovery_mode.as_str().to_string(),
         hash_chunk_kib: u64::try_from(options.perf_options.hash_chunk_bytes / 1024)
             .unwrap_or(u64::MAX),
+        unchanged_file_mode: options
+            .perf_options
+            .unchanged_file_mode
+            .as_str()
+            .to_string(),
         runs_per_path: options.runs,
         start_delay_seconds: options.start_delay_seconds,
         db_path: options.db_path.clone(),
@@ -5666,6 +6482,7 @@ fn run_tauri_app() {
             get_combined_container_detail,
             delete_combined_container,
             get_file_classification,
+            search_tags,
             save_file_classification
         ])
         .run(tauri::generate_context!())
@@ -5692,21 +6509,35 @@ mod tests {
     use super::{
         archive_traversal_depth_for_connection, build_non_leaf_aggregate_slots,
         collect_media_and_nested_archives_in_dir, detect_container_type,
+        existing_file_matches_unchanged_hint,
         file_has_duplicate_peer, is_archive_container_extension,
         is_image_extension, is_video_extension,
-        list_duplicate_groups_for_connection, list_registration_benchmarks_for_connection,
+        get_duplicate_overview_for_connection,
+        list_containers_for_combining_for_connection,
+        list_container_children_for_connection,
+        list_duplicate_groups_for_connection, list_recent_files_for_connection,
+        list_quarantined_duplicates_for_connection,
+        list_recent_containers_for_connection,
+        list_registration_benchmarks_for_connection,
         normalize_extension_from_path,
         path_is_quarantine_path, repair_stale_file_references_for_connection,
+        purge_all_quarantined_duplicates_for_connection,
+        purge_quarantined_duplicate_for_connection,
+        remove_file_and_orphaned_container,
         record_registration_benchmark_run,
         rebuild_image_group_containers, search_containers_for_connection,
         search_files_for_connection,
+        search_tags_for_connection,
         scan_archive_extracted_images, split_tags_csv,
         set_archive_traversal_depth_for_connection, unique_destination_path,
+        thumbnail_data_url_from_path_cached,
         update_file_record_and_container_for_move, upsert_file_container,
     };
-    use rusqlite::Connection;
+    use rusqlite::{params, params_from_iter, Connection};
+    use std::collections::HashMap;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::time::Instant;
 
     fn create_file(path: &Path) {
         if let Some(parent) = path.parent() {
@@ -5729,6 +6560,7 @@ mod tests {
               created_at TEXT NOT NULL DEFAULT (datetime('now')),
               updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
+            CREATE INDEX idx_files_hash_size ON files(hash, size);
             CREATE TABLE thumbnails (
               file_id INTEGER PRIMARY KEY,
               thumbnail_path TEXT NOT NULL,
@@ -5745,6 +6577,7 @@ mod tests {
               name TEXT NOT NULL UNIQUE,
               created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
+            CREATE INDEX idx_tags_name_nocase ON tags(name COLLATE NOCASE);
             CREATE TABLE file_tags (
               file_id INTEGER NOT NULL,
               tag_id INTEGER NOT NULL,
@@ -5788,9 +6621,95 @@ mod tests {
         .expect("file and container schema should be creatable");
     }
 
-        fn create_search_schema(conn: &Connection) {
-                conn.execute_batch(
-                        "
+    fn create_quarantine_query_schema(conn: &Connection) {
+        conn.execute_batch(
+            "
+            CREATE TABLE files (
+              id INTEGER PRIMARY KEY,
+              hash TEXT NOT NULL,
+              size INTEGER NOT NULL,
+              path TEXT NOT NULL UNIQUE,
+              filename TEXT NOT NULL,
+              source_created_unix_ms INTEGER,
+              source_created_source TEXT NOT NULL DEFAULT 'unknown',
+              created_at TEXT NOT NULL DEFAULT (datetime('now')),
+              updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE thumbnails (
+              file_id INTEGER PRIMARY KEY,
+              thumbnail_path TEXT NOT NULL,
+              created_at TEXT NOT NULL DEFAULT (datetime('now')),
+              updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE duplicate_quarantine_history (
+              id INTEGER PRIMARY KEY,
+              file_id INTEGER NOT NULL,
+              original_path TEXT NOT NULL,
+              quarantine_path TEXT NOT NULL,
+              quarantined_at TEXT NOT NULL DEFAULT (datetime('now')),
+              restored_at TEXT,
+              purged_at TEXT
+            );
+            CREATE INDEX idx_duplicate_quarantine_history_file_id ON duplicate_quarantine_history(file_id);
+            CREATE INDEX idx_duplicate_quarantine_history_active_id
+                ON duplicate_quarantine_history(id DESC)
+                WHERE restored_at IS NULL AND purged_at IS NULL;
+            ",
+        )
+        .expect("quarantine query schema should be creatable");
+    }
+
+    fn create_duplicate_overview_schema(conn: &Connection) {
+        conn.execute_batch(
+            "
+            CREATE TABLE files (
+              id INTEGER PRIMARY KEY,
+              hash TEXT NOT NULL,
+              size INTEGER NOT NULL,
+              path TEXT NOT NULL UNIQUE,
+              filename TEXT NOT NULL,
+              created_at TEXT NOT NULL DEFAULT (datetime('now')),
+              updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX idx_files_hash_size ON files(hash, size);
+            CREATE TABLE containers (
+              id INTEGER PRIMARY KEY,
+              container_type TEXT NOT NULL,
+              display_name TEXT NOT NULL,
+              source_path TEXT NOT NULL,
+              created_at TEXT NOT NULL DEFAULT (datetime('now')),
+              updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE file_containers (
+              file_id INTEGER PRIMARY KEY,
+              container_id INTEGER NOT NULL
+            );
+            CREATE TABLE container_children (
+              parent_container_id INTEGER NOT NULL,
+              child_container_id INTEGER NOT NULL,
+              created_at TEXT NOT NULL DEFAULT (datetime('now')),
+              PRIMARY KEY (parent_container_id, child_container_id)
+            );
+            CREATE TABLE duplicate_quarantine_history (
+              id INTEGER PRIMARY KEY,
+              file_id INTEGER NOT NULL,
+              original_path TEXT NOT NULL,
+              quarantine_path TEXT NOT NULL,
+              quarantined_at TEXT NOT NULL DEFAULT (datetime('now')),
+              restored_at TEXT,
+              purged_at TEXT
+            );
+            CREATE INDEX idx_duplicate_quarantine_history_active_id
+                ON duplicate_quarantine_history(id DESC)
+                WHERE restored_at IS NULL AND purged_at IS NULL;
+            ",
+        )
+        .expect("duplicate overview schema should be creatable");
+    }
+
+    fn create_search_schema(conn: &Connection) {
+        conn.execute_batch(
+            "
                         CREATE TABLE files (
                             id INTEGER PRIMARY KEY,
                             hash TEXT NOT NULL,
@@ -5845,10 +6764,28 @@ mod tests {
                             created_at TEXT NOT NULL DEFAULT (datetime('now')),
                             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
                         );
+                        CREATE TABLE container_thumbnails (
+                            container_id INTEGER NOT NULL,
+                            slot_index INTEGER NOT NULL,
+                            thumbnail_path TEXT NOT NULL,
+                            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                            PRIMARY KEY (container_id, slot_index)
+                        );
+                        CREATE INDEX idx_files_updated_at ON files(updated_at, id);
+                        CREATE INDEX idx_containers_updated_at ON containers(updated_at);
+                        CREATE INDEX idx_container_children_parent ON container_children(parent_container_id);
+                        CREATE INDEX idx_container_children_child ON container_children(child_container_id);
+                        CREATE INDEX idx_container_thumbnails_container_id ON container_thumbnails(container_id);
+                        CREATE INDEX idx_file_tags_file_id ON file_tags(file_id);
+                        CREATE INDEX idx_file_tags_tag_id ON file_tags(tag_id);
+                        CREATE INDEX idx_file_tags_tag_id_file_id ON file_tags(tag_id, file_id);
+                        CREATE INDEX idx_file_ratings_rating ON file_ratings(rating);
+                        CREATE INDEX idx_file_ratings_rating_file_id ON file_ratings(rating, file_id);
                         ",
-                )
-                .expect("search schema should be creatable");
-        }
+        )
+        .expect("search schema should be creatable");
+    }
 
     #[test]
     fn scan_archive_images_detects_nested_variants() {
@@ -6082,6 +7019,1709 @@ mod tests {
     }
 
     #[test]
+    fn recent_files_query_plan_uses_updated_at_index() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_search_schema(&conn);
+
+        for idx in 0..200 {
+            let updated_at = format!("2026-10-31 00:{:02}:00", idx % 60);
+            let path = format!("C:/media/{idx}.jpg");
+            let name = format!("{idx}.jpg");
+            conn.execute(
+                "
+                INSERT INTO files(id, hash, size, path, filename, source_created_unix_ms, updated_at)
+                VALUES (?, ?, 1, ?, ?, 1_000, ?)
+                ",
+                params![idx + 1, format!("h{idx}"), path, name, updated_at],
+            )
+            .expect("file row should insert");
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "
+                EXPLAIN QUERY PLAN
+                SELECT f.id, f.path, f.filename, f.hash, f.size, f.created_at, f.source_created_unix_ms, t.thumbnail_path
+                FROM files f
+                LEFT JOIN thumbnails t ON t.file_id = f.id
+                ORDER BY f.updated_at DESC, f.id DESC
+                LIMIT 100
+                ",
+            )
+            .expect("plan query should prepare");
+
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("plan query should execute");
+        let mut details: Vec<String> = Vec::new();
+        for row in rows {
+            details.push(row.expect("plan detail row should map"));
+        }
+
+        assert!(
+            details.iter().any(|line| line.contains("idx_files_updated_at")),
+            "expected query plan to use idx_files_updated_at, got: {:?}",
+            details
+        );
+    }
+
+    #[test]
+    fn recent_containers_query_plan_uses_thumbnail_container_index() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_search_schema(&conn);
+
+        for idx in 0..120i64 {
+            let container_type = if idx % 13 == 0 {
+                "archive"
+            } else if idx % 11 == 0 {
+                "combined"
+            } else {
+                "image"
+            };
+            conn.execute(
+                "
+                INSERT INTO containers(id, container_type, display_name, source_path, updated_at)
+                VALUES (?, ?, ?, ?, '2026-10-31 00:00:00')
+                ",
+                params![
+                    idx + 1,
+                    container_type,
+                    format!("container-{idx}"),
+                    format!("C:/media/{idx}"),
+                ],
+            )
+            .expect("container row should insert");
+            if container_type == "combined" {
+                conn.execute(
+                    "
+                    INSERT INTO combined_container_meta(container_id, include_children_in_search)
+                    VALUES (?, 1)
+                    ",
+                    [idx + 1],
+                )
+                .expect("combined meta row should insert");
+            }
+            if container_type == "archive" {
+                let slot_cap = if idx % 2 == 0 { 16 } else { 8 };
+                for slot in 0..slot_cap {
+                    conn.execute(
+                        "
+                        INSERT INTO container_thumbnails(container_id, slot_index, thumbnail_path)
+                        VALUES (?, ?, ?)
+                        ",
+                        params![idx + 1, slot, format!("thumb-{idx}-{slot}.jpg")],
+                    )
+                    .expect("container thumbnail row should insert");
+                }
+            }
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "
+                EXPLAIN QUERY PLAN
+                SELECT
+                    c.id,
+                    c.container_type,
+                    c.display_name,
+                    c.source_path,
+                    c.updated_at,
+                    CASE
+                        WHEN c.container_type = 'combined' THEN COALESCE(ccm.include_children_in_search, 1)
+                        ELSE NULL
+                    END AS include_children_in_search
+                FROM containers AS c
+                LEFT JOIN combined_container_meta ccm ON ccm.container_id = c.id
+                WHERE c.container_type != 'archive_virtual'
+                ORDER BY
+                    CASE
+                        WHEN c.container_type = 'archive'
+                            AND NOT EXISTS (
+                                SELECT 1
+                                FROM container_thumbnails ct
+                                WHERE ct.container_id = c.id
+                                LIMIT 1 OFFSET 15
+                            )
+                        THEN 0
+                        ELSE 1
+                    END ASC,
+                    c.updated_at DESC,
+                    c.id DESC
+                LIMIT 100
+                ",
+            )
+            .expect("plan query should prepare");
+
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("plan query should execute");
+        let mut details: Vec<String> = Vec::new();
+        for row in rows {
+            details.push(row.expect("plan detail row should map"));
+        }
+
+        assert!(
+            details.iter().any(|line| {
+                line.contains("idx_container_thumbnails_container_id")
+                    || line.contains("sqlite_autoindex_container_thumbnails_1")
+            }),
+            "expected query plan to use container_thumbnails container index, got: {:?}",
+            details
+        );
+    }
+
+    #[test]
+    fn list_container_children_query_plan_uses_parent_index() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_search_schema(&conn);
+
+        for idx in 0..150i64 {
+            let container_type = if idx % 9 == 0 { "combined" } else { "image" };
+            conn.execute(
+                "
+                INSERT INTO containers(id, container_type, display_name, source_path, updated_at)
+                VALUES (?, ?, ?, ?, '2026-10-31 00:00:00')
+                ",
+                params![
+                    idx + 1,
+                    container_type,
+                    format!("container-{idx}"),
+                    format!("C:/media/{idx}"),
+                ],
+            )
+            .expect("container row should insert");
+            if container_type == "combined" {
+                conn.execute(
+                    "
+                    INSERT INTO combined_container_meta(container_id, include_children_in_search)
+                    VALUES (?, 1)
+                    ",
+                    [idx + 1],
+                )
+                .expect("combined meta row should insert");
+            }
+        }
+        for idx in 2..150i64 {
+            conn.execute(
+                "
+                INSERT INTO container_children(parent_container_id, child_container_id)
+                VALUES (?, ?)
+                ",
+                params![1, idx + 1],
+            )
+            .expect("child row should insert");
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "
+                EXPLAIN QUERY PLAN
+                SELECT
+                    c.id,
+                    c.container_type,
+                    c.display_name,
+                    c.source_path,
+                    c.updated_at,
+                    CASE
+                        WHEN c.container_type = 'combined' THEN COALESCE(ccm.include_children_in_search, 1)
+                        ELSE NULL
+                    END AS include_children_in_search
+                FROM container_children cc
+                INNER JOIN containers c ON c.id = cc.child_container_id
+                LEFT JOIN combined_container_meta ccm ON ccm.container_id = c.id
+                WHERE cc.parent_container_id = 1
+                ORDER BY
+                    CASE WHEN c.container_type = 'archive_virtual' THEN 0 ELSE 1 END ASC,
+                    c.display_name ASC,
+                    c.updated_at DESC,
+                    c.id DESC
+                ",
+            )
+            .expect("plan query should prepare");
+
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("plan query should execute");
+        let mut details: Vec<String> = Vec::new();
+        for row in rows {
+            details.push(row.expect("plan detail row should map"));
+        }
+
+        assert!(
+            details.iter().any(|line| {
+                line.contains("idx_container_children_parent")
+                    || line.contains("sqlite_autoindex_container_children_1")
+            }),
+            "expected query plan to use container_children parent index, got: {:?}",
+            details
+        );
+    }
+
+    #[test]
+    fn unchanged_file_hint_matches_when_path_size_and_modified_match() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        conn.execute_batch(
+            "
+            CREATE TABLE files (
+                id INTEGER PRIMARY KEY,
+                hash TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                path TEXT NOT NULL UNIQUE,
+                filename TEXT NOT NULL,
+                source_created_unix_ms INTEGER,
+                source_created_source TEXT NOT NULL DEFAULT 'unknown',
+                source_modified_unix_ms INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            ",
+        )
+        .expect("files table should be creatable");
+        conn.execute(
+            "
+            INSERT INTO files(id, hash, size, path, filename, source_modified_unix_ms)
+            VALUES (1, 'h1', 123, 'C:/media/a.jpg', 'a.jpg', 10_000)
+            ",
+            [],
+        )
+        .expect("file row should insert");
+
+        let matched = existing_file_matches_unchanged_hint(
+            &conn,
+            "C:/media/a.jpg",
+            123,
+            Some(10_000),
+        )
+        .expect("unchanged hint check should succeed");
+        assert!(matched);
+    }
+
+    #[test]
+    fn unchanged_file_hint_rejects_mismatch_or_missing_modified_time() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        conn.execute_batch(
+            "
+            CREATE TABLE files (
+                id INTEGER PRIMARY KEY,
+                hash TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                path TEXT NOT NULL UNIQUE,
+                filename TEXT NOT NULL,
+                source_created_unix_ms INTEGER,
+                source_created_source TEXT NOT NULL DEFAULT 'unknown',
+                source_modified_unix_ms INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            ",
+        )
+        .expect("files table should be creatable");
+        conn.execute(
+            "
+            INSERT INTO files(id, hash, size, path, filename, source_modified_unix_ms)
+            VALUES (1, 'h1', 123, 'C:/media/a.jpg', 'a.jpg', 10_000)
+            ",
+            [],
+        )
+        .expect("file row should insert");
+
+        let size_mismatch = existing_file_matches_unchanged_hint(
+            &conn,
+            "C:/media/a.jpg",
+            456,
+            Some(10_000),
+        )
+        .expect("unchanged hint check should succeed");
+        assert!(!size_mismatch);
+
+        let missing_modified = existing_file_matches_unchanged_hint(
+            &conn,
+            "C:/media/a.jpg",
+            123,
+            None,
+        )
+        .expect("unchanged hint check should succeed");
+        assert!(!missing_modified);
+    }
+
+    #[test]
+    fn list_containers_for_combining_excludes_archive_virtual_and_counts_children() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_search_schema(&conn);
+
+        conn.execute_batch(
+            "
+            INSERT INTO containers(id, container_type, display_name, source_path, updated_at) VALUES
+              (1, 'combined', 'combined-a', 'combined://a', '2026-10-01 00:00:00'),
+              (2, 'image', 'img-a', 'C:/media/a.jpg', '2026-10-01 00:00:01'),
+              (3, 'archive_virtual', 'virt-a', 'archive://a', '2026-10-01 00:00:02'),
+              (4, 'image', 'img-b', 'C:/media/b.jpg', '2026-10-01 00:00:03');
+            INSERT INTO container_children(parent_container_id, child_container_id) VALUES
+              (1, 2),
+              (1, 4);
+            INSERT INTO combined_container_meta(container_id, include_children_in_search) VALUES
+              (1, 1);
+            ",
+        )
+        .expect("container rows should insert");
+
+        let results = list_containers_for_combining_for_connection(
+            &conn,
+            None,
+            Some(false),
+            Some(20),
+        )
+        .expect("combine candidate query should succeed");
+
+        assert!(results.iter().all(|c| c.container_type != "archive_virtual"));
+        let combined = results
+            .iter()
+            .find(|c| c.id == 1)
+            .expect("combined container should be present");
+        assert_eq!(combined.child_count, 2);
+        assert_eq!(combined.include_children_in_search, Some(true));
+    }
+
+    #[test]
+    fn search_containers_child_count_subquery_uses_parent_index() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_search_schema(&conn);
+
+        for idx in 0..50 {
+            conn.execute(
+                "
+                INSERT INTO containers(id, container_type, display_name, source_path, updated_at)
+                VALUES (?, 'image', ?, ?, '2026-10-31 00:00:00')
+                ",
+                params![
+                    idx + 1,
+                    format!("img-{idx}"),
+                    format!("C:/media/{idx}.jpg"),
+                ],
+            )
+            .expect("container row should insert");
+        }
+        for idx in 1..40 {
+            conn.execute(
+                "
+                INSERT INTO container_children(parent_container_id, child_container_id)
+                VALUES (?, ?)
+                ",
+                params![idx, idx + 1],
+            )
+            .expect("child link should insert");
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "
+                EXPLAIN QUERY PLAN
+                SELECT
+                    c.id,
+                    c.container_type,
+                    c.display_name,
+                    c.source_path,
+                    c.updated_at,
+                    COALESCE((
+                        SELECT COUNT(*)
+                        FROM container_children cc_count
+                        WHERE cc_count.parent_container_id = c.id
+                    ), 0) AS child_count
+                FROM containers c
+                ORDER BY c.updated_at DESC, c.id DESC
+                LIMIT 20
+                ",
+            )
+            .expect("plan query should prepare");
+
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("plan query should execute");
+        let mut details: Vec<String> = Vec::new();
+        for row in rows {
+            details.push(row.expect("plan detail row should map"));
+        }
+
+        assert!(
+            details
+                .iter()
+                .any(|line| line.contains("idx_container_children_parent")),
+            "expected query plan to use idx_container_children_parent, got: {:?}",
+            details
+        );
+    }
+
+    #[test]
+    fn search_containers_hidden_child_filter_uses_parent_child_pk_index() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_search_schema(&conn);
+
+        for idx in 0..30 {
+            let container_type = if idx % 5 == 0 { "combined" } else { "image" };
+            conn.execute(
+                "
+                INSERT INTO containers(id, container_type, display_name, source_path, updated_at)
+                VALUES (?, ?, ?, ?, '2026-10-31 00:00:00')
+                ",
+                params![
+                    idx + 1,
+                    container_type,
+                    format!("c-{idx}"),
+                    format!("C:/media/{idx}"),
+                ],
+            )
+            .expect("container row should insert");
+            if container_type == "combined" {
+                conn.execute(
+                    "
+                    INSERT INTO combined_container_meta(container_id, include_children_in_search)
+                    VALUES (?, 0)
+                    ",
+                    [idx + 1],
+                )
+                .expect("combined meta row should insert");
+            }
+        }
+        for idx in 2..30 {
+            conn.execute(
+                "
+                INSERT INTO container_children(parent_container_id, child_container_id)
+                VALUES (?, ?)
+                ",
+                params![1, idx],
+            )
+            .expect("child row should insert");
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "
+                EXPLAIN QUERY PLAN
+                SELECT c.id
+                FROM containers c
+                WHERE c.id NOT IN (
+                    SELECT cc_hidden.child_container_id
+                    FROM container_children cc_hidden
+                    INNER JOIN containers parent_c ON parent_c.id = cc_hidden.parent_container_id
+                    LEFT JOIN combined_container_meta hidden_meta ON hidden_meta.container_id = parent_c.id
+                    WHERE parent_c.container_type = 'combined'
+                      AND COALESCE(hidden_meta.include_children_in_search, 1) = 0
+                )
+                ORDER BY c.updated_at DESC, c.id DESC
+                LIMIT 50
+                ",
+            )
+            .expect("plan query should prepare");
+
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("plan query should execute");
+        let mut details: Vec<String> = Vec::new();
+        for row in rows {
+            details.push(row.expect("plan detail row should map"));
+        }
+
+        assert!(
+            details
+                .iter()
+                .any(|line| line.contains("sqlite_autoindex_container_children_1")),
+            "expected query plan to use container_children parent-child PK index, got: {:?}",
+            details
+        );
+    }
+
+    #[test]
+    fn search_files_rating_filter_uses_rating_index() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_search_schema(&conn);
+
+        for idx in 0..100i64 {
+            conn.execute(
+                "
+                INSERT INTO files(id, hash, size, path, filename, updated_at)
+                VALUES (?, ?, 1, ?, ?, '2026-10-31 00:00:00')
+                ",
+                params![
+                    idx + 1,
+                    format!("h{idx}"),
+                    format!("C:/media/{idx}.jpg"),
+                    format!("f{idx}.jpg"),
+                ],
+            )
+            .expect("file row should insert");
+            conn.execute(
+                "INSERT INTO file_ratings(file_id, rating) VALUES (?, ?)",
+                params![idx + 1, (idx % 5) + 1],
+            )
+            .expect("rating row should insert");
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "
+                EXPLAIN QUERY PLAN
+                SELECT f.id
+                FROM files f
+                INNER JOIN file_ratings fr_filter
+                    ON fr_filter.file_id = f.id
+                   AND fr_filter.rating >= 3
+                ORDER BY f.updated_at DESC, f.id DESC
+                LIMIT 50
+                ",
+            )
+            .expect("plan query should prepare");
+
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("plan query should execute");
+        let mut details: Vec<String> = Vec::new();
+        for row in rows {
+            details.push(row.expect("plan detail row should map"));
+        }
+
+        assert!(
+            details
+                .iter()
+                .any(|line| line.contains("idx_file_ratings_rating")),
+            "expected query plan to use idx_file_ratings_rating, got: {:?}",
+            details
+        );
+    }
+
+    #[test]
+    fn search_tags_returns_case_insensitive_escaped_prefixes_with_limit() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_duplicate_query_schema(&conn);
+
+        for idx in 0..55 {
+            conn.execute(
+                "INSERT INTO tags(name) VALUES (?)",
+                [format!("Item-{idx:02}")],
+            )
+            .expect("tag row should insert");
+        }
+        conn.execute(
+            "INSERT INTO tags(name) VALUES ('favorite%'), ('favoriteX'), ('favorite_extra'), ('favoriteXextra')",
+            [],
+        )
+        .expect("special-character tag rows should insert");
+
+        let bounded = search_tags_for_connection(&conn, "ITEM-")
+            .expect("case-insensitive prefix search should succeed");
+        assert_eq!(bounded.len(), 50);
+        assert_eq!(bounded.first().map(String::as_str), Some("Item-00"));
+        assert_eq!(bounded.last().map(String::as_str), Some("Item-49"));
+
+        assert_eq!(
+            search_tags_for_connection(&conn, "FAVORITE%")
+                .expect("percent prefix search should succeed"),
+            vec!["favorite%".to_string()]
+        );
+        assert_eq!(
+            search_tags_for_connection(&conn, "FAVORITE_")
+                .expect("underscore prefix search should succeed"),
+            vec!["favorite_extra".to_string()]
+        );
+    }
+
+    #[test]
+    fn search_tags_prefix_query_uses_name_index() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_duplicate_query_schema(&conn);
+
+        let mut stmt = conn
+            .prepare(
+                r"
+                EXPLAIN QUERY PLAN
+                SELECT name
+                FROM tags
+                WHERE name COLLATE NOCASE LIKE ?1 ESCAPE '\'
+                ORDER BY name COLLATE NOCASE ASC, name ASC
+                LIMIT 50
+                ",
+            )
+            .expect("tag query plan should prepare");
+        let rows = stmt
+            .query_map(["favorite%"], |row| row.get::<_, String>(3))
+            .expect("tag query plan should execute");
+        let mut details = Vec::new();
+        for row in rows {
+            details.push(row.expect("tag query plan detail should map"));
+        }
+
+        assert!(
+            details
+                .iter()
+                .any(|line| line.contains("idx_tags_name_nocase")),
+            "expected tag query plan to use idx_tags_name_nocase, got: {:?}",
+            details
+        );
+    }
+
+    #[test]
+    fn search_files_tag_filter_uses_tag_index() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_search_schema(&conn);
+
+        conn.execute("INSERT INTO tags(id, name) VALUES (1, 'focus')", [])
+            .expect("tag row should insert");
+        for idx in 0..100i64 {
+            conn.execute(
+                "
+                INSERT INTO files(id, hash, size, path, filename, updated_at)
+                VALUES (?, ?, 1, ?, ?, '2026-10-31 00:00:00')
+                ",
+                params![
+                    idx + 1,
+                    format!("h{idx}"),
+                    format!("C:/media/{idx}.jpg"),
+                    format!("f{idx}.jpg"),
+                ],
+            )
+            .expect("file row should insert");
+            if idx % 2 == 0 {
+                conn.execute(
+                    "INSERT INTO file_tags(file_id, tag_id) VALUES (?, 1)",
+                    params![idx + 1],
+                )
+                .expect("file tag row should insert");
+            }
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "
+                EXPLAIN QUERY PLAN
+                SELECT f.id
+                FROM files f
+                INNER JOIN file_tags ft_filter
+                    ON ft_filter.file_id = f.id
+                   AND ft_filter.tag_id = 1
+                ORDER BY f.updated_at DESC, f.id DESC
+                LIMIT 50
+                ",
+            )
+            .expect("plan query should prepare");
+
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("plan query should execute");
+        let mut details: Vec<String> = Vec::new();
+        for row in rows {
+            details.push(row.expect("plan detail row should map"));
+        }
+
+        assert!(
+            details.iter().any(|line| line.contains("idx_file_tags_tag_id")),
+            "expected query plan to use idx_file_tags_tag_id, got: {:?}",
+            details
+        );
+    }
+
+    #[test]
+    fn search_files_tag_only_ordered_probe_preserves_complete_results() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_search_schema(&conn);
+        conn.execute(
+            "INSERT INTO tags(id, name) VALUES (1, 'dense'), (2, 'sparse')",
+            [],
+        )
+        .expect("tag rows should insert");
+
+        for id in 1..=5i64 {
+            conn.execute(
+                "
+                INSERT INTO files(id, hash, size, path, filename, updated_at)
+                VALUES (?, ?, 1, ?, ?, ?)
+                ",
+                params![
+                    id,
+                    format!("h{id}"),
+                    format!("C:/media/{id}.jpg"),
+                    format!("{id}.jpg"),
+                    format!("2026-11-{:02} 00:00:00", id),
+                ],
+            )
+            .expect("file row should insert");
+        }
+        for id in [3i64, 4, 5] {
+            conn.execute(
+                "INSERT INTO file_tags(file_id, tag_id) VALUES (?, 1)",
+                [id],
+            )
+            .expect("dense file tag should insert");
+        }
+        conn.execute(
+            "INSERT INTO file_tags(file_id, tag_id) VALUES (2, 2)",
+            [],
+        )
+        .expect("sparse file tag should insert");
+
+        let dense = search_files_for_connection(
+            &conn,
+            None,
+            None,
+            Some("dense".into()),
+            None,
+            None,
+            None,
+            Some(3),
+        )
+        .expect("dense tag search should succeed");
+        assert_eq!(
+            dense.iter().map(|file| file.id).collect::<Vec<_>>(),
+            vec![5, 4, 3]
+        );
+
+        let sparse = search_files_for_connection(
+            &conn,
+            None,
+            None,
+            Some("sparse".into()),
+            None,
+            None,
+            None,
+            Some(3),
+        )
+        .expect("sparse tag search should succeed");
+        assert_eq!(
+            sparse.iter().map(|file| file.id).collect::<Vec<_>>(),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn search_files_tag_only_ordered_probe_uses_recent_index() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_search_schema(&conn);
+        let mut stmt = conn
+            .prepare(
+                "
+                EXPLAIN QUERY PLAN
+                SELECT f.id
+                FROM (
+                    SELECT id, updated_at
+                    FROM files INDEXED BY idx_files_updated_at
+                    ORDER BY updated_at DESC, id DESC
+                    LIMIT 8000
+                ) f
+                WHERE EXISTS (
+                    SELECT 1
+                    FROM file_tags ft
+                    WHERE ft.file_id = f.id AND ft.tag_id = 1
+                )
+                ORDER BY f.updated_at DESC, f.id DESC
+                LIMIT 500
+                ",
+            )
+            .expect("plan query should prepare");
+
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("plan query should execute");
+        let mut details = Vec::new();
+        for row in rows {
+            details.push(row.expect("plan detail row should map"));
+        }
+
+        assert!(
+            details.iter().any(|line| line.contains("idx_files_updated_at")),
+            "expected tag-only probe to use the recent-files index, got: {:?}",
+            details
+        );
+    }
+
+    #[test]
+    fn quarantined_duplicates_query_plan_uses_active_history_index() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_quarantine_query_schema(&conn);
+
+        for idx in 0..200i64 {
+            conn.execute(
+                "
+                INSERT INTO files(id, hash, size, path, filename, updated_at)
+                VALUES (?, ?, 1, ?, ?, '2026-10-31 00:00:00')
+                ",
+                params![
+                    idx + 1,
+                    format!("h{idx}"),
+                    format!("C:/media/{idx}.jpg"),
+                    format!("f{idx}.jpg"),
+                ],
+            )
+            .expect("file row should insert");
+
+            let restored_at = if idx % 4 == 0 {
+                Some("2026-11-01 00:00:00")
+            } else {
+                None
+            };
+            conn.execute(
+                "
+                INSERT INTO duplicate_quarantine_history(
+                    id,
+                    file_id,
+                    original_path,
+                    quarantine_path,
+                    quarantined_at,
+                    restored_at,
+                    purged_at
+                )
+                VALUES (?, ?, ?, ?, '2026-10-31 00:00:00', ?, NULL)
+                ",
+                params![
+                    idx + 1,
+                    idx + 1,
+                    format!("C:/media/{idx}.jpg"),
+                    format!("C:/media/.thumbscontainer_quarantine/{idx}.jpg"),
+                    restored_at
+                ],
+            )
+            .expect("quarantine row should insert");
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "
+                EXPLAIN QUERY PLAN
+                SELECT
+                    q.file_id,
+                    f.filename,
+                    f.hash,
+                    f.size,
+                    q.original_path,
+                    q.quarantine_path,
+                    q.quarantined_at
+                FROM duplicate_quarantine_history q
+                INNER JOIN files f ON f.id = q.file_id
+                WHERE q.restored_at IS NULL AND q.purged_at IS NULL
+                ORDER BY q.id DESC
+                LIMIT 100
+                ",
+            )
+            .expect("plan query should prepare");
+
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("plan query should execute");
+        let mut details: Vec<String> = Vec::new();
+        for row in rows {
+            details.push(row.expect("plan detail row should map"));
+        }
+
+        assert!(
+            details
+                .iter()
+                .any(|line| line.contains("idx_duplicate_quarantine_history_active_id")),
+            "expected query plan to use idx_duplicate_quarantine_history_active_id, got: {:?}",
+            details
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn quarantined_duplicates_query_slice_benchmark_smoke() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_quarantine_query_schema(&conn);
+
+        for idx in 0..15_000i64 {
+            conn.execute(
+                "
+                INSERT INTO files(id, hash, size, path, filename, updated_at)
+                VALUES (?, ?, 1, ?, ?, datetime('now'))
+                ",
+                params![
+                    idx + 1,
+                    format!("h{idx}"),
+                    format!("C:/media/library/item{idx}.jpg"),
+                    format!("item{idx}.jpg"),
+                ],
+            )
+            .expect("file row should insert");
+
+            conn.execute(
+                "
+                INSERT INTO duplicate_quarantine_history(
+                    id,
+                    file_id,
+                    original_path,
+                    quarantine_path,
+                    quarantined_at,
+                    restored_at,
+                    purged_at
+                )
+                VALUES (?, ?, ?, ?, datetime('now'), NULL, NULL)
+                ",
+                params![
+                    idx + 1,
+                    idx + 1,
+                    format!("C:/media/library/item{idx}.jpg"),
+                    format!("C:/media/library/.thumbscontainer_quarantine/{idx}_item.jpg"),
+                ],
+            )
+            .expect("quarantine row should insert");
+        }
+
+        let started = Instant::now();
+        let rows = list_quarantined_duplicates_for_connection(&conn, Some(600))
+            .expect("list_quarantined_duplicates_for_connection should succeed");
+        let elapsed = started.elapsed().as_millis();
+
+        assert_eq!(rows.len(), 600);
+        println!(
+            "quarantined_duplicates_query_slice_benchmark_smoke: search_ms={elapsed} rows={}",
+            rows.len()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn quarantined_duplicates_query_slice_benchmark_real_db_if_available() {
+        let candidates = [
+            "../scripts/t024-real-bench/t014-20261031-hintmap-r2/db/post/thumbscontainer.db",
+            "../scripts/t024-real-bench/t014-20261031-r2/db/post/thumbscontainer.db",
+        ];
+        let db_path = candidates.iter().find(|p| Path::new(p).exists());
+        let Some(db_path) = db_path else {
+            println!(
+                "quarantined_duplicates_query_slice_benchmark_real_db_if_available: skipped (no benchmark db found)"
+            );
+            return;
+        };
+
+        let conn = Connection::open(db_path).expect("benchmark db should open");
+
+        let started = Instant::now();
+        let rows = list_quarantined_duplicates_for_connection(&conn, Some(600))
+            .expect("list_quarantined_duplicates_for_connection should succeed");
+        let elapsed = started.elapsed().as_millis();
+
+        println!(
+            "quarantined_duplicates_query_slice_benchmark_real_db_if_available: db={} search_ms={} rows={}",
+            db_path,
+            elapsed,
+            rows.len()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn recent_files_query_slice_benchmark_smoke() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_search_schema(&conn);
+
+        for idx in 0..12_000i64 {
+            conn.execute(
+                "
+                INSERT INTO files(id, hash, size, path, filename, source_created_unix_ms, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+                ",
+                params![
+                    idx + 1,
+                    format!("h{idx}"),
+                    (idx % 4096) + 1,
+                    format!("C:/media/library/set{}/item{idx}.jpg", idx % 40),
+                    format!("item{idx}.jpg"),
+                    1_700_000_000_000i64 + idx,
+                ],
+            )
+            .expect("file row should insert");
+
+            if idx % 2 == 0 {
+                conn.execute(
+                    "INSERT INTO thumbnails(file_id, thumbnail_path) VALUES (?, ?)",
+                    params![idx + 1, format!("thumb-{idx}.jpg")],
+                )
+                .expect("thumbnail row should insert");
+            }
+        }
+
+        let started = Instant::now();
+        let rows = list_recent_files_for_connection(&conn, Some(300))
+            .expect("list_recent_files_for_connection should succeed");
+        let elapsed = started.elapsed().as_millis();
+
+        assert!(!rows.is_empty());
+        println!(
+            "recent_files_query_slice_benchmark_smoke: search_ms={elapsed} rows={}",
+            rows.len()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn recent_containers_query_slice_benchmark_smoke() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_search_schema(&conn);
+
+        for idx in 0..10_000i64 {
+            let container_type = if idx % 31 == 0 {
+                "archive_virtual"
+            } else if idx % 11 == 0 {
+                "archive"
+            } else if idx % 17 == 0 {
+                "combined"
+            } else {
+                "image"
+            };
+            conn.execute(
+                "
+                INSERT INTO containers(id, container_type, display_name, source_path, updated_at)
+                VALUES (?, ?, ?, ?, datetime('now'))
+                ",
+                params![
+                    idx + 1,
+                    container_type,
+                    format!("container-{idx}"),
+                    format!("C:/media/{idx}.dat"),
+                ],
+            )
+            .expect("container row should insert");
+
+            if container_type == "combined" {
+                conn.execute(
+                    "
+                    INSERT INTO combined_container_meta(container_id, include_children_in_search)
+                    VALUES (?, ?)
+                    ",
+                    params![idx + 1, if idx % 34 == 0 { 0 } else { 1 }],
+                )
+                .expect("combined meta row should insert");
+            } else if container_type == "archive" {
+                let slot_cap = if idx % 2 == 0 { 16 } else { 8 };
+                for slot in 0..slot_cap {
+                    conn.execute(
+                        "
+                        INSERT INTO container_thumbnails(container_id, slot_index, thumbnail_path)
+                        VALUES (?, ?, ?)
+                        ",
+                        params![idx + 1, slot, format!("thumb-{idx}-{slot}.jpg")],
+                    )
+                    .expect("container thumbnail row should insert");
+                }
+            }
+        }
+
+        for idx in 3..2_000i64 {
+            if idx % 3 == 0 {
+                conn.execute(
+                    "
+                    INSERT INTO container_children(parent_container_id, child_container_id)
+                    VALUES (?, ?)
+                    ",
+                    params![2, idx + 1],
+                )
+                .expect("container child row should insert");
+            }
+        }
+
+        let started = Instant::now();
+        let rows = list_recent_containers_for_connection(&conn, Some(300))
+            .expect("list_recent_containers_for_connection should succeed");
+        let elapsed = started.elapsed().as_millis();
+
+        assert!(!rows.is_empty());
+        println!(
+            "recent_containers_query_slice_benchmark_smoke: search_ms={elapsed} rows={}",
+            rows.len()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn container_children_query_slice_benchmark_smoke() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_search_schema(&conn);
+
+        for idx in 0..10_000i64 {
+            let container_type = if idx % 17 == 0 { "combined" } else { "image" };
+            conn.execute(
+                "
+                INSERT INTO containers(id, container_type, display_name, source_path, updated_at)
+                VALUES (?, ?, ?, ?, datetime('now'))
+                ",
+                params![
+                    idx + 1,
+                    container_type,
+                    format!("container-{idx}"),
+                    format!("C:/media/{idx}.dat"),
+                ],
+            )
+            .expect("container row should insert");
+
+            if container_type == "combined" {
+                conn.execute(
+                    "
+                    INSERT INTO combined_container_meta(container_id, include_children_in_search)
+                    VALUES (?, ?)
+                    ",
+                    params![idx + 1, if idx % 34 == 0 { 0 } else { 1 }],
+                )
+                .expect("combined meta row should insert");
+            }
+        }
+
+        for idx in 1..7_500i64 {
+            conn.execute(
+                "
+                INSERT INTO container_children(parent_container_id, child_container_id)
+                VALUES (?, ?)
+                ",
+                params![1, idx + 1],
+            )
+            .expect("container child row should insert");
+        }
+
+        let started = Instant::now();
+        let rows = list_container_children_for_connection(&conn, 1)
+            .expect("list_container_children_for_connection should succeed");
+        let elapsed = started.elapsed().as_millis();
+
+        assert!(!rows.is_empty());
+        println!(
+            "container_children_query_slice_benchmark_smoke: search_ms={elapsed} rows={}",
+            rows.len()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn container_query_slice_benchmark_smoke() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_search_schema(&conn);
+
+        for idx in 0..10_000i64 {
+            let container_type = if idx % 31 == 0 {
+                "archive_virtual"
+            } else if idx % 17 == 0 {
+                "combined"
+            } else {
+                "image"
+            };
+            conn.execute(
+                "
+                INSERT INTO containers(id, container_type, display_name, source_path, updated_at)
+                VALUES (?, ?, ?, ?, datetime('now'))
+                ",
+                params![
+                    idx + 1,
+                    container_type,
+                    format!("container-{idx}"),
+                    format!("C:/media/{idx}.dat"),
+                ],
+            )
+            .expect("container row should insert");
+
+            if container_type == "combined" {
+                conn.execute(
+                    "
+                    INSERT INTO combined_container_meta(container_id, include_children_in_search)
+                    VALUES (?, ?)
+                    ",
+                    params![idx + 1, if idx % 34 == 0 { 0 } else { 1 }],
+                )
+                .expect("combined meta row should insert");
+            }
+        }
+
+        for idx in 2..10_000i64 {
+            if idx % 5 == 0 {
+                conn.execute(
+                    "
+                    INSERT INTO container_children(parent_container_id, child_container_id)
+                    VALUES (?, ?)
+                    ",
+                    params![17, idx + 1],
+                )
+                .expect("container child row should insert");
+            }
+        }
+
+        let combine_started = Instant::now();
+        let combine_rows = list_containers_for_combining_for_connection(
+            &conn,
+            Some("container".to_string()),
+            Some(false),
+            Some(300),
+        )
+        .expect("list_containers_for_combining should succeed");
+        let combine_elapsed = combine_started.elapsed().as_millis();
+
+        let search_started = Instant::now();
+        let search_rows = search_containers_for_connection(
+            &conn,
+            Some("C:/media".to_string()),
+            Some("container".to_string()),
+            Some(false),
+            Some(true),
+            None,
+            None,
+            Some(300),
+        )
+        .expect("search_containers should succeed");
+        let search_elapsed = search_started.elapsed().as_millis();
+
+        assert!(!combine_rows.is_empty());
+        assert!(!search_rows.is_empty());
+        println!(
+            "container_query_slice_benchmark_smoke: combine_ms={combine_elapsed} search_ms={search_elapsed} combine_rows={} search_rows={}",
+            combine_rows.len(),
+            search_rows.len()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn container_query_slice_benchmark_real_db_if_available() {
+        let candidates = [
+            "../scripts/t024-real-bench/t014-20261031-hintmap-r2/db/post/thumbscontainer.db",
+            "../scripts/t024-real-bench/t014-20261031-r2/db/post/thumbscontainer.db",
+        ];
+        let db_path = candidates.iter().find(|p| Path::new(p).exists());
+        let Some(db_path) = db_path else {
+            println!("container_query_slice_benchmark_real_db_if_available: skipped (no benchmark db found)");
+            return;
+        };
+
+        let conn = Connection::open(db_path).expect("benchmark db should open");
+
+        let combine_started = Instant::now();
+        let combine_rows = list_containers_for_combining_for_connection(
+            &conn,
+            None,
+            Some(false),
+            Some(300),
+        )
+        .expect("list_containers_for_combining should succeed");
+        let combine_elapsed = combine_started.elapsed().as_millis();
+
+        let search_started = Instant::now();
+        let search_rows = search_containers_for_connection(
+            &conn,
+            Some("archive".to_string()),
+            Some("zip".to_string()),
+            Some(false),
+            Some(true),
+            None,
+            None,
+            Some(300),
+        )
+        .expect("search_containers should succeed");
+        let search_elapsed = search_started.elapsed().as_millis();
+
+        println!(
+            "container_query_slice_benchmark_real_db_if_available: db={} combine_ms={} search_ms={} combine_rows={} search_rows={}",
+            db_path,
+            combine_elapsed,
+            search_elapsed,
+            combine_rows.len(),
+            search_rows.len()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn file_query_slice_benchmark_smoke() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_search_schema(&conn);
+
+        for idx in 0..12_000i64 {
+            conn.execute(
+                "
+                INSERT INTO files(id, hash, size, path, filename, source_created_unix_ms, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+                ",
+                params![
+                    idx + 1,
+                    format!("h{idx}"),
+                    (idx % 4096) + 1,
+                    format!("C:/media/library/set{}/item{idx}.jpg", idx % 40),
+                    format!("item{idx}.jpg"),
+                    1_700_000_000_000i64 + idx,
+                ],
+            )
+            .expect("file row should insert");
+
+            if idx % 2 == 0 {
+                conn.execute(
+                    "INSERT INTO thumbnails(file_id, thumbnail_path) VALUES (?, ?)",
+                    params![idx + 1, format!("thumb-{idx}.jpg")],
+                )
+                .expect("thumbnail row should insert");
+            }
+            if idx % 3 == 0 {
+                conn.execute(
+                    "INSERT INTO file_ratings(file_id, rating) VALUES (?, ?)",
+                    params![idx + 1, (idx % 5) + 1],
+                )
+                .expect("rating row should insert");
+            }
+        }
+
+        let started = Instant::now();
+        let rows = search_files_for_connection(
+            &conn,
+            Some("library/set1".to_string()),
+            Some("item".to_string()),
+            None,
+            Some(3),
+            None,
+            None,
+            Some(300),
+        )
+        .expect("search_files should succeed");
+        let elapsed = started.elapsed().as_millis();
+
+        assert!(!rows.is_empty());
+        println!(
+            "file_query_slice_benchmark_smoke: search_ms={elapsed} rows={}",
+            rows.len()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn file_query_slice_tag_filter_benchmark_smoke() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_search_schema(&conn);
+        conn.execute("INSERT INTO tags(id, name) VALUES (1, 'focus')", [])
+            .expect("tag row should insert");
+
+        for idx in 0..12_000i64 {
+            conn.execute(
+                "
+                INSERT INTO files(id, hash, size, path, filename, source_created_unix_ms, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+                ",
+                params![
+                    idx + 1,
+                    format!("h{idx}"),
+                    (idx % 4096) + 1,
+                    format!("C:/media/library/set{}/item{idx}.jpg", idx % 40),
+                    format!("item{idx}.jpg"),
+                    1_700_000_000_000i64 + idx,
+                ],
+            )
+            .expect("file row should insert");
+
+            if idx % 2 == 0 {
+                conn.execute(
+                    "INSERT INTO file_tags(file_id, tag_id) VALUES (?, 1)",
+                    params![idx + 1],
+                )
+                .expect("file tag row should insert");
+            }
+        }
+
+        let started = Instant::now();
+        let rows = search_files_for_connection(
+            &conn,
+            Some("library/set1".to_string()),
+            Some("item".to_string()),
+            Some("focus".to_string()),
+            None,
+            None,
+            None,
+            Some(300),
+        )
+        .expect("search_files should succeed");
+        let elapsed = started.elapsed().as_millis();
+
+        assert!(!rows.is_empty());
+        println!(
+            "file_query_slice_tag_filter_benchmark_smoke: search_ms={elapsed} rows={}",
+            rows.len()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn file_query_tag_only_strategy_benchmark_smoke() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_search_schema(&conn);
+        conn.execute("INSERT INTO tags(id, name) VALUES (1, 'focus')", [])
+            .expect("tag row should insert");
+        conn.execute("INSERT INTO tags(id, name) VALUES (2, 'rare')", [])
+            .expect("rare tag row should insert");
+
+        for idx in 0..50_000i64 {
+            conn.execute(
+                "
+                INSERT INTO files(id, hash, size, path, filename, updated_at)
+                VALUES (?, ?, 1, ?, ?, datetime('now'))
+                ",
+                params![
+                    idx + 1,
+                    format!("h{idx}"),
+                    format!("C:/media/{idx}.jpg"),
+                    format!("{idx}.jpg"),
+                ],
+            )
+            .expect("file row should insert");
+
+            if idx % 10 != 0 {
+                conn.execute(
+                    "INSERT INTO file_tags(file_id, tag_id) VALUES (?, 1)",
+                    [idx + 1],
+                )
+                .expect("file tag row should insert");
+            }
+            if idx % 100 == 0 {
+                conn.execute(
+                    "INSERT INTO file_tags(file_id, tag_id) VALUES (?, 2)",
+                    [idx + 1],
+                )
+                .expect("rare file tag row should insert");
+            }
+        }
+
+        for (tag_name, tag_id, density) in [("focus", 1, "90%"), ("rare", 2, "1%")] {
+            let started = Instant::now();
+            let adaptive_rows = search_files_for_connection(
+                &conn,
+                None,
+                None,
+                Some(tag_name.into()),
+                None,
+                None,
+                None,
+                Some(300),
+            )
+            .expect("tag search should succeed")
+            .into_iter()
+            .map(|file| file.id)
+            .collect::<Vec<_>>();
+            let adaptive_elapsed = started.elapsed().as_micros();
+
+            let started = Instant::now();
+            let mut stmt = conn
+                .prepare(
+                    "
+                SELECT
+                    f.id,
+                    f.path,
+                    f.filename,
+                    f.hash,
+                    f.size,
+                    f.created_at,
+                    f.source_created_unix_ms
+                FROM files f
+                INNER JOIN file_tags ft_filter
+                    ON ft_filter.file_id = f.id AND ft_filter.tag_id = ?
+                    ORDER BY f.updated_at DESC, f.id DESC
+                    LIMIT 300
+                    ",
+                )
+            .expect("tag-index join query should prepare");
+            let rows = stmt
+            .query_map([tag_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                ))
+            })
+            .expect("tag-index join query should execute");
+            let joined_base_rows = rows
+            .collect::<Result<Vec<_>, _>>()
+            .expect("tag-index join rows should map");
+            if !joined_base_rows.is_empty() {
+            let placeholders = vec!["?"; joined_base_rows.len()].join(",");
+            let thumb_sql = format!(
+                "SELECT file_id, thumbnail_path FROM thumbnails WHERE file_id IN ({placeholders})"
+            );
+            let thumb_params = joined_base_rows
+                .iter()
+                .map(|(id, ..)| *id)
+                .collect::<Vec<_>>();
+            let mut thumb_stmt = conn
+                .prepare(&thumb_sql)
+                .expect("baseline thumbnail lookup should prepare");
+            let _thumbnails = thumb_stmt
+                .query_map(params_from_iter(thumb_params.iter()), |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .expect("baseline thumbnail lookup should execute")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("baseline thumbnail rows should map");
+            }
+            let joined_rows = joined_base_rows
+            .iter()
+            .map(|(id, ..)| *id)
+            .collect::<Vec<_>>();
+            let join_elapsed = started.elapsed().as_micros();
+
+            assert_eq!(adaptive_rows, joined_rows);
+            println!(
+            "file_query_tag_only_strategy_benchmark_smoke: tag={tag_name} density={density} rows={} adaptive_us={adaptive_elapsed} join_us={join_elapsed}",
+            adaptive_rows.len()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn file_query_slice_benchmark_real_db_if_available() {
+        let candidates = [
+            "../scripts/t024-real-bench/t014-20261031-hintmap-r2/db/post/thumbscontainer.db",
+            "../scripts/t024-real-bench/t014-20261031-r2/db/post/thumbscontainer.db",
+        ];
+        let db_path = candidates.iter().find(|p| Path::new(p).exists());
+        let Some(db_path) = db_path else {
+            println!("file_query_slice_benchmark_real_db_if_available: skipped (no benchmark db found)");
+            return;
+        };
+
+        let conn = Connection::open(db_path).expect("benchmark db should open");
+        let started = Instant::now();
+        let rows = search_files_for_connection(
+            &conn,
+            Some("archive".to_string()),
+            Some("zip".to_string()),
+            None,
+            Some(3),
+            None,
+            None,
+            Some(300),
+        )
+        .expect("search_files should succeed");
+        let elapsed = started.elapsed().as_millis();
+
+        println!(
+            "file_query_slice_benchmark_real_db_if_available: db={} search_ms={} rows={}",
+            db_path,
+            elapsed,
+            rows.len()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn file_query_slice_benchmark_real_db_nonzero_if_available() {
+        let candidates = [
+            "../scripts/t024-real-bench/t014-20261031-hintmap-r2/db/post/thumbscontainer.db",
+            "../scripts/t024-real-bench/t014-20261031-r2/db/post/thumbscontainer.db",
+        ];
+        let db_path = candidates.iter().find(|p| Path::new(p).exists());
+        let Some(db_path) = db_path else {
+            println!(
+                "file_query_slice_benchmark_real_db_nonzero_if_available: skipped (no benchmark db found)"
+            );
+            return;
+        };
+
+        let conn = Connection::open(db_path).expect("benchmark db should open");
+        let sample = conn.query_row(
+            "SELECT path, filename FROM files ORDER BY updated_at DESC, id DESC LIMIT 1",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        );
+        let (sample_path, sample_filename) = match sample {
+            Ok(sample) => sample,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                println!(
+                    "file_query_slice_benchmark_real_db_nonzero_if_available: skipped (files table is empty)"
+                );
+                return;
+            }
+            Err(err) => panic!("failed to load sample file row from benchmark db: {err}"),
+        };
+
+        let started = Instant::now();
+        let narrow_rows = search_files_for_connection(
+            &conn,
+            Some(sample_path.clone()),
+            Some(sample_filename.clone()),
+            None,
+            None,
+            None,
+            None,
+            Some(300),
+        )
+        .expect("narrow search_files should succeed");
+        let narrow_elapsed = started.elapsed().as_millis();
+
+        let rating_floor: Option<i64> = conn
+            .query_row("SELECT MIN(rating) FROM file_ratings", [], |row| row.get(0))
+            .ok()
+            .flatten();
+        let rating_result = rating_floor.map(|min_rating| {
+            let rating_started = Instant::now();
+            let rows = search_files_for_connection(
+                &conn,
+                None,
+                None,
+                None,
+                Some(min_rating),
+                None,
+                None,
+                Some(300),
+            )
+            .expect("rating search_files should succeed");
+            (min_rating, rating_started.elapsed().as_millis(), rows.len())
+        });
+
+        let tag_name: Option<String> = conn
+            .query_row(
+                "
+                SELECT t.name
+                FROM tags t
+                INNER JOIN file_tags ft ON ft.tag_id = t.id
+                ORDER BY ft.file_id DESC
+                LIMIT 1
+                ",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        let tag_result = tag_name.as_ref().map(|tag| {
+            let tag_started = Instant::now();
+            let rows = search_files_for_connection(
+                &conn,
+                None,
+                None,
+                Some(tag.clone()),
+                None,
+                None,
+                None,
+                Some(300),
+            )
+            .expect("tag search_files should succeed");
+            (tag.clone(), tag_started.elapsed().as_millis(), rows.len())
+        });
+
+        println!(
+            "file_query_slice_benchmark_real_db_nonzero_if_available: db={} narrow_ms={} narrow_rows={} sample_filename={}",
+            db_path,
+            narrow_elapsed,
+            narrow_rows.len(),
+            sample_filename
+        );
+        match rating_result {
+            Some((min_rating, elapsed_ms, rows)) => println!(
+                "file_query_slice_benchmark_real_db_nonzero_if_available: rating_min={} rating_ms={} rating_rows={}",
+                min_rating, elapsed_ms, rows
+            ),
+            None => println!(
+                "file_query_slice_benchmark_real_db_nonzero_if_available: rating search skipped (no ratings)"
+            ),
+        }
+        match tag_result {
+            Some((tag, elapsed_ms, rows)) => println!(
+                "file_query_slice_benchmark_real_db_nonzero_if_available: tag={} tag_ms={} tag_rows={}",
+                tag, elapsed_ms, rows
+            ),
+            None => println!(
+                "file_query_slice_benchmark_real_db_nonzero_if_available: tag search skipped (no tagged files)"
+            ),
+        }
+    }
+
+    #[test]
     fn image_folder_container_uses_earliest_child_creation_datetime() {
         let conn = Connection::open_in_memory().expect("in-memory db should open");
         create_file_and_container_schema(&conn);
@@ -6294,6 +8934,31 @@ mod tests {
     }
 
     #[test]
+    fn thumbnail_data_url_cache_returns_consistent_value() {
+        let image_path = std::env::temp_dir().join(format!(
+            "thumbscontainer_thumb_cache_{}.png",
+            std::process::id()
+        ));
+        fs::write(&image_path, b"thumb-bytes").expect("thumbnail fixture should be written");
+
+        let mut cache: HashMap<String, Option<String>> = HashMap::new();
+        let path = image_path.to_string_lossy().to_string();
+        let first = thumbnail_data_url_from_path_cached(&path, &mut cache);
+        let second = thumbnail_data_url_from_path_cached(&path, &mut cache);
+
+        assert_eq!(first, second);
+        assert_eq!(cache.len(), 1);
+        assert!(
+            first
+                .as_deref()
+                .map(|value| value.starts_with("data:image/png;base64,"))
+                .unwrap_or(false)
+        );
+
+        fs::remove_file(&image_path).expect("thumbnail fixture should be removed");
+    }
+
+    #[test]
     fn split_tags_csv_ignores_empty_entries() {
         let tags = split_tags_csv("alpha, beta ,, ,gamma");
         assert_eq!(tags, vec!["alpha", "beta", "gamma"]);
@@ -6333,6 +8998,488 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_overview_aggregates_counts_in_one_pass() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_duplicate_overview_schema(&conn);
+
+        conn.execute_batch(
+            "
+            INSERT INTO files(id, hash, size, path, filename, updated_at) VALUES
+              (1, 'dup_a', 10, 'C:/media/a1.jpg', 'a1.jpg', '2026-11-01 00:00:00'),
+              (2, 'dup_a', 10, 'C:/media/a2.jpg', 'a2.jpg', '2026-11-01 00:00:01'),
+              (3, 'dup_b', 20, 'C:/media/b1.jpg', 'b1.jpg', '2026-11-01 00:00:02'),
+              (4, 'dup_b', 20, 'C:/media/b2.jpg', 'b2.jpg', '2026-11-01 00:00:03'),
+              (5, 'solo', 30, 'C:/media/c1.jpg', 'c1.jpg', '2026-11-01 00:00:04');
+            INSERT INTO duplicate_quarantine_history(id, file_id, original_path, quarantine_path, quarantined_at) VALUES
+              (1, 1, 'C:/media/a1.jpg', 'C:/media/.thumbscontainer_quarantine/1_a1.jpg', '2026-11-01 00:01:00'),
+              (2, 2, 'C:/media/a2.jpg', 'C:/media/.thumbscontainer_quarantine/2_a2.jpg', '2026-11-01 00:01:01');
+            INSERT INTO duplicate_quarantine_history(id, file_id, original_path, quarantine_path, quarantined_at, restored_at) VALUES
+              (3, 3, 'C:/media/b1.jpg', 'C:/media/.thumbscontainer_quarantine/3_b1.jpg', '2026-11-01 00:01:02', '2026-11-01 00:02:00');
+            ",
+        )
+        .expect("seed rows should insert");
+
+        let overview =
+            get_duplicate_overview_for_connection(&conn).expect("duplicate overview should succeed");
+        assert_eq!(overview.total_files, 5);
+        assert_eq!(overview.duplicate_groups, 2);
+        assert_eq!(overview.duplicate_files, 4);
+        assert_eq!(overview.quarantined_files, 2);
+    }
+
+    #[test]
+    fn duplicate_overview_query_plan_uses_hash_size_index() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_duplicate_overview_schema(&conn);
+
+        for idx in 0..300i64 {
+            let hash = format!("h{}", idx / 3);
+            conn.execute(
+                "
+                INSERT INTO files(id, hash, size, path, filename, updated_at)
+                VALUES (?, ?, ?, ?, ?, '2026-11-01 00:00:00')
+                ",
+                params![
+                    idx + 1,
+                    hash,
+                    (idx / 3) + 1,
+                    format!("C:/media/{idx}.jpg"),
+                    format!("{idx}.jpg"),
+                ],
+            )
+            .expect("file row should insert");
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "
+                EXPLAIN QUERY PLAN
+                WITH grouped AS (
+                    SELECT COUNT(1) AS group_count
+                    FROM files
+                    GROUP BY hash, size
+                ),
+                dupes AS (
+                    SELECT
+                        COALESCE(SUM(group_count), 0) AS total_files,
+                        COALESCE(SUM(CASE WHEN group_count > 1 THEN 1 ELSE 0 END), 0) AS duplicate_groups,
+                        COALESCE(SUM(CASE WHEN group_count > 1 THEN group_count ELSE 0 END), 0) AS duplicate_files
+                    FROM grouped
+                )
+                SELECT
+                    d.total_files,
+                    d.duplicate_groups,
+                    d.duplicate_files,
+                    (
+                        SELECT COUNT(1)
+                        FROM duplicate_quarantine_history
+                        WHERE restored_at IS NULL AND purged_at IS NULL
+                    ) AS quarantined_files
+                FROM dupes d
+                ",
+            )
+            .expect("plan query should prepare");
+
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("plan query should execute");
+        let mut details: Vec<String> = Vec::new();
+        for row in rows {
+            details.push(row.expect("plan detail row should map"));
+        }
+
+        assert!(
+            details.iter().any(|line| line.contains("idx_files_hash_size")),
+            "expected query plan to use idx_files_hash_size, got: {:?}",
+            details
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn duplicate_overview_query_slice_benchmark_smoke() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_duplicate_overview_schema(&conn);
+
+        for idx in 0..18_000i64 {
+            let hash_group = idx / 3;
+            conn.execute(
+                "
+                INSERT INTO files(id, hash, size, path, filename, updated_at)
+                VALUES (?, ?, ?, ?, ?, datetime('now'))
+                ",
+                params![
+                    idx + 1,
+                    format!("dup_{hash_group}"),
+                    2048 + (hash_group % 64),
+                    format!("C:/media/library/item{idx}.jpg"),
+                    format!("item{idx}.jpg"),
+                ],
+            )
+            .expect("file row should insert");
+        }
+        for idx in 0..1_500i64 {
+            conn.execute(
+                "
+                INSERT INTO duplicate_quarantine_history(
+                    id,
+                    file_id,
+                    original_path,
+                    quarantine_path,
+                    quarantined_at,
+                    restored_at,
+                    purged_at
+                )
+                VALUES (?, ?, ?, ?, datetime('now'), NULL, NULL)
+                ",
+                params![
+                    idx + 1,
+                    idx + 1,
+                    format!("C:/media/library/item{idx}.jpg"),
+                    format!("C:/media/library/.thumbscontainer_quarantine/{idx}_item.jpg"),
+                ],
+            )
+            .expect("quarantine row should insert");
+        }
+
+        let started = Instant::now();
+        let overview =
+            get_duplicate_overview_for_connection(&conn).expect("duplicate overview should succeed");
+        let elapsed = started.elapsed().as_millis();
+
+        assert_eq!(overview.total_files, 18_000);
+        assert_eq!(overview.duplicate_groups, 6_000);
+        assert_eq!(overview.duplicate_files, 18_000);
+        assert_eq!(overview.quarantined_files, 1_500);
+        println!(
+            "duplicate_overview_query_slice_benchmark_smoke: search_ms={elapsed} total_files={} duplicate_groups={} duplicate_files={} quarantined_files={}",
+            overview.total_files,
+            overview.duplicate_groups,
+            overview.duplicate_files,
+            overview.quarantined_files
+        );
+    }
+
+    #[test]
+    fn purge_quarantined_duplicate_helper_reuses_connection_and_marks_purged() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_duplicate_overview_schema(&conn);
+
+        let base = std::env::temp_dir().join(format!(
+            "thumbscontainer_quarantine_purge_helper_{}",
+            std::process::id()
+        ));
+        if base.exists() {
+            let _ = fs::remove_dir_all(&base);
+        }
+        let quarantine_dir = base.join(".thumbscontainer_quarantine");
+        fs::create_dir_all(&quarantine_dir).expect("quarantine dir should be creatable");
+        let quarantined_file = quarantine_dir.join("1_sample.jpg");
+        create_file(&quarantined_file);
+
+        conn.execute(
+            "
+            INSERT INTO files(id, hash, size, path, filename, updated_at)
+            VALUES (1, 'h1', 42, ?, 'sample.jpg', datetime('now'))
+            ",
+            [quarantined_file.to_string_lossy().as_ref()],
+        )
+        .expect("file row should insert");
+        conn.execute(
+            "
+            INSERT INTO duplicate_quarantine_history(
+                id,
+                file_id,
+                original_path,
+                quarantine_path,
+                quarantined_at
+            )
+            VALUES (1, 1, 'C:/media/sample.jpg', ?, datetime('now'))
+            ",
+            [quarantined_file.to_string_lossy().as_ref()],
+        )
+        .expect("quarantine history row should insert");
+
+        let result = purge_quarantined_duplicate_for_connection(&conn, 1)
+            .expect("purge helper should succeed");
+        assert_eq!(result.action, "purge");
+        assert_eq!(result.current_path, "(purged)");
+        assert!(!quarantined_file.exists(), "quarantined file should be removed");
+
+        let remaining_files = conn
+            .query_row("SELECT COUNT(1) FROM files WHERE id = 1", [], |row| row.get::<_, i64>(0))
+            .expect("files count should query");
+        assert_eq!(remaining_files, 0);
+
+        let purged_at = conn
+            .query_row(
+                "SELECT purged_at FROM duplicate_quarantine_history WHERE id = 1",
+                [],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .expect("purged_at should query");
+        assert!(purged_at.is_some(), "purged_at should be recorded");
+
+        if base.exists() {
+            fs::remove_dir_all(&base).expect("temp purge helper directory should be removable");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn purge_quarantined_duplicate_connection_reuse_benchmark_smoke() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_duplicate_overview_schema(&conn);
+
+        let base = std::env::temp_dir().join(format!(
+            "thumbscontainer_quarantine_purge_bench_{}",
+            std::process::id()
+        ));
+        if base.exists() {
+            let _ = fs::remove_dir_all(&base);
+        }
+        let quarantine_dir = base.join(".thumbscontainer_quarantine");
+        fs::create_dir_all(&quarantine_dir).expect("quarantine dir should be creatable");
+
+        let entry_count = 1_200i64;
+        for idx in 1..=entry_count {
+            let quarantined_file = quarantine_dir.join(format!("{idx}_sample.jpg"));
+            create_file(&quarantined_file);
+            conn.execute(
+                "
+                INSERT INTO files(id, hash, size, path, filename, updated_at)
+                VALUES (?, ?, 42, ?, ?, datetime('now'))
+                ",
+                params![
+                    idx,
+                    format!("h{idx}"),
+                    quarantined_file.to_string_lossy(),
+                    format!("sample_{idx}.jpg"),
+                ],
+            )
+            .expect("file row should insert");
+            conn.execute(
+                "
+                INSERT INTO duplicate_quarantine_history(
+                    id,
+                    file_id,
+                    original_path,
+                    quarantine_path,
+                    quarantined_at
+                )
+                VALUES (?, ?, ?, ?, datetime('now'))
+                ",
+                params![
+                    idx,
+                    idx,
+                    format!("C:/media/sample_{idx}.jpg"),
+                    quarantined_file.to_string_lossy(),
+                ],
+            )
+            .expect("history row should insert");
+        }
+
+        let started = Instant::now();
+        let summary = purge_all_quarantined_duplicates_for_connection(&conn)
+            .expect("bulk purge helper should succeed");
+        let elapsed = started.elapsed().as_millis();
+        assert_eq!(summary.requested, entry_count as usize);
+        assert_eq!(summary.purged, entry_count as usize);
+        assert_eq!(summary.failed, 0);
+        assert!(summary.failures.is_empty());
+
+        let remaining_active = conn
+            .query_row(
+                "
+                SELECT COUNT(1)
+                FROM duplicate_quarantine_history
+                WHERE restored_at IS NULL AND purged_at IS NULL
+                ",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("remaining active count should query");
+        assert_eq!(remaining_active, 0);
+
+        println!(
+            "purge_quarantined_duplicate_connection_reuse_benchmark_smoke: purge_ms={elapsed} entries={entry_count}"
+        );
+
+        if base.exists() {
+            fs::remove_dir_all(&base).expect("temp purge benchmark directory should be removable");
+        }
+    }
+
+    #[test]
+    fn bulk_purge_quarantined_duplicates_removes_empty_quarantine_directory() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_duplicate_overview_schema(&conn);
+
+        let base = std::env::temp_dir().join(format!(
+            "thumbscontainer_quarantine_bulk_cleanup_{}",
+            std::process::id()
+        ));
+        if base.exists() {
+            let _ = fs::remove_dir_all(&base);
+        }
+        let quarantine_dir = base.join(".thumbscontainer_quarantine");
+        fs::create_dir_all(&quarantine_dir).expect("quarantine dir should be creatable");
+
+        for idx in 1..=2i64 {
+            let quarantined_file = quarantine_dir.join(format!("{idx}_sample.jpg"));
+            create_file(&quarantined_file);
+            conn.execute(
+                "
+                INSERT INTO files(id, hash, size, path, filename, updated_at)
+                VALUES (?, ?, 42, ?, ?, datetime('now'))
+                ",
+                params![
+                    idx,
+                    format!("h{idx}"),
+                    quarantined_file.to_string_lossy(),
+                    format!("sample_{idx}.jpg"),
+                ],
+            )
+            .expect("file row should insert");
+            conn.execute(
+                "
+                INSERT INTO duplicate_quarantine_history(
+                    id,
+                    file_id,
+                    original_path,
+                    quarantine_path,
+                    quarantined_at
+                )
+                VALUES (?, ?, ?, ?, datetime('now'))
+                ",
+                params![
+                    idx,
+                    idx,
+                    format!("C:/media/sample_{idx}.jpg"),
+                    quarantined_file.to_string_lossy(),
+                ],
+            )
+            .expect("history row should insert");
+        }
+
+        let summary = purge_all_quarantined_duplicates_for_connection(&conn)
+            .expect("bulk purge helper should succeed");
+        assert_eq!(summary.requested, 2);
+        assert_eq!(summary.purged, 2);
+        assert_eq!(summary.failed, 0);
+        assert!(summary.failures.is_empty());
+        assert!(
+            !quarantine_dir.exists(),
+            "empty quarantine directory should be removed after bulk purge"
+        );
+
+        if base.exists() {
+            fs::remove_dir_all(&base).expect("temp bulk cleanup directory should be removable");
+        }
+    }
+
+    #[test]
+    fn bulk_purge_quarantined_duplicates_reports_missing_file_rows() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_duplicate_overview_schema(&conn);
+
+        conn.execute(
+            "
+            INSERT INTO duplicate_quarantine_history(
+                id,
+                file_id,
+                original_path,
+                quarantine_path,
+                quarantined_at
+            )
+            VALUES (1, 99, 'C:/media/missing.jpg', 'C:/media/.thumbscontainer_quarantine/99_missing.jpg', datetime('now'))
+            ",
+            [],
+        )
+        .expect("history row should insert");
+
+        let summary = purge_all_quarantined_duplicates_for_connection(&conn)
+            .expect("bulk purge helper should succeed");
+        assert_eq!(summary.requested, 1);
+        assert_eq!(summary.purged, 0);
+        assert_eq!(summary.failed, 1);
+        assert!(
+            summary.failures[0].contains("failed to resolve file 99: Query returned no rows"),
+            "unexpected failure payload: {:?}",
+            summary.failures
+        );
+
+        let active_count = conn
+            .query_row(
+                "
+                SELECT COUNT(1)
+                FROM duplicate_quarantine_history
+                WHERE restored_at IS NULL AND purged_at IS NULL
+                ",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("active history count should query");
+        assert_eq!(active_count, 1);
+    }
+
+    #[test]
+    fn remove_file_and_orphaned_container_preserves_referenced_parent_and_removes_orphan() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_file_and_container_schema(&conn);
+        conn.execute_batch(
+            "
+            CREATE TABLE container_children (
+                parent_container_id INTEGER NOT NULL,
+                child_container_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (parent_container_id, child_container_id)
+            );
+            ",
+        )
+        .expect("container_children table should be creatable");
+
+        conn.execute_batch(
+            "
+            INSERT INTO containers(id, container_type, display_name, source_path) VALUES
+              (1, 'image', 'parent-a', 'C:/media/a.jpg'),
+              (2, 'image', 'child-a', 'C:/media/child.jpg'),
+              (3, 'image', 'orphan-b', 'C:/media/b.jpg');
+            INSERT INTO files(id, hash, size, path, filename, updated_at) VALUES
+              (11, 'h11', 100, 'C:/media/a.jpg', 'a.jpg', datetime('now')),
+              (33, 'h33', 100, 'C:/media/b.jpg', 'b.jpg', datetime('now'));
+            INSERT INTO file_containers(file_id, container_id) VALUES
+              (11, 1),
+              (33, 3);
+            INSERT INTO container_children(parent_container_id, child_container_id) VALUES
+              (1, 2);
+            ",
+        )
+        .expect("seed rows should insert");
+
+        remove_file_and_orphaned_container(&conn, 11)
+            .expect("removing parent-linked file should succeed");
+        let remaining_parent = conn
+            .query_row("SELECT COUNT(1) FROM containers WHERE id = 1", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("container query should succeed");
+        assert_eq!(
+            remaining_parent, 1,
+            "parent container should remain because it still has child links"
+        );
+
+        remove_file_and_orphaned_container(&conn, 33)
+            .expect("removing orphan-linked file should succeed");
+        let remaining_orphan = conn
+            .query_row("SELECT COUNT(1) FROM containers WHERE id = 3", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("container query should succeed");
+        assert_eq!(remaining_orphan, 0, "orphan container should be removed");
+    }
+
+    #[test]
     fn duplicate_group_query_orders_by_size_recency_and_hash() {
         let conn = Connection::open_in_memory().expect("in-memory db should open");
         create_duplicate_query_schema(&conn);
@@ -6362,6 +9509,221 @@ mod tests {
 
         let top_group_file_ids: Vec<i64> = groups[0].files.iter().map(|file| file.id).collect();
         assert_eq!(top_group_file_ids, vec![2, 1, 3]);
+    }
+
+    #[test]
+    fn duplicate_group_query_includes_sorted_tags_and_rating() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_duplicate_query_schema(&conn);
+
+        conn.execute_batch(
+            "
+            INSERT INTO files(id, hash, size, path, filename, updated_at) VALUES
+              (1, 'group_a', 100, 'C:/media/a1.jpg', 'a1.jpg', '2026-09-01 09:00:00'),
+              (2, 'group_a', 100, 'C:/media/a2.jpg', 'a2.jpg', '2026-09-01 09:00:01');
+            INSERT INTO tags(id, name) VALUES
+              (1, 'beta'),
+              (2, 'alpha');
+            INSERT INTO file_tags(file_id, tag_id) VALUES
+              (1, 1),
+              (1, 2);
+            INSERT INTO file_ratings(file_id, rating) VALUES (1, 4);
+            ",
+        )
+        .expect("duplicate group seed should insert");
+
+        let groups = list_duplicate_groups_for_connection(&conn, 10, 10)
+            .expect("duplicate groups should load");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].files.len(), 2);
+
+        let tagged = groups[0]
+            .files
+            .iter()
+            .find(|file| file.id == 1)
+            .expect("tagged file should be present");
+        assert_eq!(tagged.tags, vec!["alpha".to_string(), "beta".to_string()]);
+        assert_eq!(tagged.rating, Some(4));
+    }
+
+    #[test]
+    fn duplicate_groups_query_plan_uses_hash_size_index() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_duplicate_query_schema(&conn);
+
+        for idx in 0..900i64 {
+            let hash = format!("dup_{}", idx / 3);
+            conn.execute(
+                "
+                INSERT INTO files(id, hash, size, path, filename, updated_at)
+                VALUES (?, ?, ?, ?, ?, datetime('now'))
+                ",
+                params![
+                    idx + 1,
+                    hash,
+                    100 + (idx / 3),
+                    format!("C:/media/{idx}.jpg"),
+                    format!("{idx}.jpg"),
+                ],
+            )
+            .expect("file row should insert");
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "
+                EXPLAIN QUERY PLAN
+                WITH selected_groups AS (
+                    SELECT
+                        hash,
+                        size,
+                        COUNT(1) AS file_count,
+                        MAX(updated_at) AS latest_updated_at
+                    FROM files INDEXED BY idx_files_hash_size
+                    GROUP BY hash, size
+                    HAVING COUNT(1) > 1
+                    ORDER BY file_count DESC, latest_updated_at DESC, hash ASC
+                    LIMIT ?1
+                ),
+                ranked_files AS (
+                    SELECT
+                        f.id,
+                        f.hash,
+                        f.size,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY f.hash, f.size
+                            ORDER BY f.updated_at DESC, f.id DESC
+                        ) AS file_rank
+                    FROM files f INDEXED BY idx_files_hash_size
+                    INNER JOIN selected_groups sg
+                        ON sg.hash = f.hash
+                       AND sg.size = f.size
+                )
+                SELECT
+                    sg.hash,
+                    sg.size,
+                    rf.id
+                FROM selected_groups sg
+                INNER JOIN ranked_files rf
+                    ON rf.hash = sg.hash
+                   AND rf.size = sg.size
+                   AND rf.file_rank <= ?2
+                ORDER BY
+                    sg.file_count DESC,
+                    sg.latest_updated_at DESC,
+                    sg.hash ASC,
+                    rf.file_rank ASC
+                ",
+            )
+            .expect("plan query should prepare");
+
+        let rows = stmt
+            .query_map(params![200i64, 100i64], |row| row.get::<_, String>(3))
+            .expect("plan query should execute");
+        let mut details: Vec<String> = Vec::new();
+        for row in rows {
+            details.push(row.expect("plan detail row should map"));
+        }
+
+        assert!(
+            details.iter().any(|line| line.contains("idx_files_hash_size")),
+            "expected query plan to use idx_files_hash_size, got: {:?}",
+            details
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn duplicate_groups_query_slice_benchmark_smoke() {
+        let conn = Connection::open_in_memory().expect("in-memory db should open");
+        create_duplicate_query_schema(&conn);
+
+        conn.execute("INSERT INTO tags(id, name) VALUES (1, 'focus')", [])
+            .expect("tag row should insert");
+
+        let mut file_id = 1i64;
+        for group_idx in 0..2_500i64 {
+            let hash = format!("dup_group_{group_idx}");
+            for variant in 0..3i64 {
+                let path = format!("C:/media/group{group_idx}/item{variant}.jpg");
+                let filename = format!("item{variant}.jpg");
+                conn.execute(
+                    "
+                    INSERT INTO files(id, hash, size, path, filename, updated_at)
+                    VALUES (?, ?, 1000, ?, ?, datetime('now'))
+                    ",
+                    params![file_id, hash, path, filename],
+                )
+                .expect("file row should insert");
+
+                if variant % 2 == 0 {
+                    conn.execute(
+                        "INSERT INTO thumbnails(file_id, thumbnail_path) VALUES (?, ?)",
+                        params![file_id, format!("thumb-{file_id}.jpg")],
+                    )
+                    .expect("thumbnail row should insert");
+                }
+                if variant % 3 == 0 {
+                    conn.execute(
+                        "INSERT INTO file_ratings(file_id, rating) VALUES (?, ?)",
+                        params![file_id, 4],
+                    )
+                    .expect("rating row should insert");
+                }
+                if variant % 2 == 0 {
+                    conn.execute(
+                        "INSERT INTO file_tags(file_id, tag_id) VALUES (?, 1)",
+                        params![file_id],
+                    )
+                    .expect("file tag row should insert");
+                }
+                file_id += 1;
+            }
+        }
+
+        let started = Instant::now();
+        let groups = list_duplicate_groups_for_connection(&conn, 200, 100)
+            .expect("list_duplicate_groups_for_connection should succeed");
+        let elapsed = started.elapsed().as_millis();
+
+        assert!(!groups.is_empty());
+        println!(
+            "duplicate_groups_query_slice_benchmark_smoke: search_ms={elapsed} groups={} first_group_files={}",
+            groups.len(),
+            groups[0].files.len()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn duplicate_groups_query_slice_benchmark_real_db_if_available() {
+        let candidates = [
+            "../scripts/t024-real-bench/t014-20261031-hintmap-r2/db/post/thumbscontainer.db",
+            "../scripts/t024-real-bench/t014-20261031-r2/db/post/thumbscontainer.db",
+        ];
+        let db_path = candidates.iter().find(|p| Path::new(p).exists());
+        let Some(db_path) = db_path else {
+            println!(
+                "duplicate_groups_query_slice_benchmark_real_db_if_available: skipped (no benchmark db found)"
+            );
+            return;
+        };
+
+        let conn = Connection::open(db_path).expect("benchmark db should open");
+
+        let started = Instant::now();
+        let groups = list_duplicate_groups_for_connection(&conn, 200, 100)
+            .expect("list_duplicate_groups_for_connection should succeed");
+        let elapsed = started.elapsed().as_millis();
+        let first_group_files = groups.first().map(|group| group.files.len()).unwrap_or(0);
+
+        println!(
+            "duplicate_groups_query_slice_benchmark_real_db_if_available: db={} search_ms={} groups={} first_group_files={}",
+            db_path,
+            elapsed,
+            groups.len(),
+            first_group_files
+        );
     }
 
     #[test]
