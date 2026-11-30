@@ -138,7 +138,8 @@ For every meaningful implementation step:
 
 Maintain short, concrete rules learned from corrections or repository-specific failures. Tighten an existing rule instead of duplicating it. Remove obsolete rules.
 
-- None yet.
+- Never run thumbnail generation or archive extraction synchronously inside `register_folder_blocking` (regression of T009/D002 in `7192b34`); keep heavy media work in background jobs and always delete temporary archive extraction directories (`archive_extract*`) immediately after processing.
+- Keep the live SQLite database (especially with `WAL` mode) and thumbnail cache on local storage; never host live SQLite files on SMB/CIFS network shares.
 
 ## 13. User handoff and action requests
 

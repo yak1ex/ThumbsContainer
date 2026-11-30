@@ -13,15 +13,22 @@ Develop a Windows desktop application for registering, organizing, previewing, c
 
 ## Current status
 
-The project has a buildable desktop baseline with completed registration, persistence, classification search, container modeling, registration progress controls, image/video/archive previews, thumbnail maintenance, background thumbnail jobs, archive diagnostics, archive-derived virtual container hierarchy, combined-container UX and search semantics, and a persisted nested-archive traversal policy. Dedupe flow, creation-datetime persistence/search criteria, network-storage registration baseline tuning, extension targeting, and stale-reference repair are completed. T027's bounded existing-tag discovery and Classification tag editing are user-confirmed, and its configured frontend check passes. T028 is the next priority for broader UI usability, separate from tag-specific work. T014's current implementation and synthetic evidence remain useful, but further performance tuning is deprioritized until representative measurements identify a bottleneck with a worthwhile, measurable expected gain. Real-library common/rare tag comparison remains unrepresentative because only a few files are tagged; do not ask the user to manufacture tag data.
+The project has a buildable desktop baseline with completed registration, persistence, classification search, container modeling, registration progress controls, image/video/archive previews, thumbnail maintenance, archive diagnostics, archive-derived virtual container hierarchy, combined-container UX and search semantics, and a persisted nested-archive traversal policy. Dedupe flow, creation-datetime persistence/search criteria, network-storage registration baseline tuning, extension targeting, stale-reference repair, and T027 bounded tag-discovery/Classification tag editing are completed and user-confirmed where recorded.
+
+A 2026-11-30 review identified critical gaps before real-library operating evaluation (`Register (performance) -> Add properties (UI) -> Evaluation`):
+- Commit `7192b34` silently regressed T009/D002: thumbnail generation and double archive extraction currently run synchronously inside `register_folder_blocking`, and temporary `archive_extract` / `archive_extract_virtual` directories under `%AppData%` are never deleted.
+- T014's opt-in unchanged-file skip mode is currently CLI-only and not exposed in the desktop UI.
+- The monolithic single-scroll UI and file-only classification schema block everyday tagging/rating workflows across containers (`image_folder`, `archive`, `video`, `virtual_group`, `combined`).
+
+The agreed execution path moves Phase 1 (`T029`, `T030`) to registration performance and safety, Phase 2 (`T032`, `T028`, `T031`) to container-first classification (`D009`) and an everyday UI, Phase 3 to the first operating evaluation on the user's NAS media library, and Phase 4 (`T019`) to video-in-archive previews immediately post-evaluation, followed by `T013`, `T014`, `T015`, `T023`, and `T021` based on evaluation evidence. Real-library tag/rating measurements remain deferred until natural population during evaluation; do not ask the user to manufacture tag data.
 
 ## Active task
 
-- Task: T028
-- Current step: Added a separate task for usability across the application, not only tag-related UI.
-- Next step: Review the main user workflows, identify and prioritize recurring usability friction, then implement focused improvements.
-- Waiting on: Nothing; this review can proceed without additional data or user setup.
-- Required action: None. The next step is an agent-led UI review; T027's updated tag workflow has been confirmed by the user.
+- Task: T029
+- Current step: Task ledger, priorities, and architectural decisions (D009-D011) updated for the `Register -> Add properties -> Evaluation` roadmap.
+- Next step: Implement T029 (restore background thumbnail/archive job queue per D002, enable local SQLite WAL and busy_timeout, consolidate archive extraction to a single pass, and remove temporary archive extraction directories immediately plus maintenance cleanup for leaked dirs).
+- Waiting on: User confirmation to begin implementation (documentation-only update requested before coding).
+- Required action: Confirm when ready to start implementing T029.
 
 ## Current plan
 
@@ -30,41 +37,51 @@ This ordered list expresses the agreed execution order. Task IDs provide stable 
 Planning date: 2026-10-30
 Last reviewed: 2026-11-30
 
-1. Phase 1 - T028 improve overall UI usability
-  - Why now: the user confirmed the tag UI improvement and noted that usability issues extend across the application. This is now higher priority than further tuning without representative evidence of worthwhile gains.
+1. Phase 1 - Registration readiness (`T029`, `T030`; conditional `T033` only if post-fix measurements demand it)
+  - Why now: real-library operating evaluation requires fast, repeatable, disk-safe registration before adding properties. Restores background thumbnail/archive jobs (T009/D002 regression), eliminates the 2x `%AppData%` archive temp-dir leak, exposes opt-in unchanged-file skip in the UI (`D007`), switches scans to recognized media/archive extensions (`D010`), and fixes `image_folder` detection and move-identity preservation.
   - Deliverables:
-    - Review registration, Search/results, Classification, container browsing, duplicates, and maintenance workflows for concrete usability friction.
-    - Prioritize improvements by user impact and implementation risk; track substantial areas separately rather than bundling a broad redesign.
-    - Preserve accessibility, responsive layouts, and visible/actionable operation feedback.
-  - Verification target: focused frontend checks and user validation of changed Windows UI workflows.
-2. Phase 2 - T015 testing and release reliability
-  - Why next: establish regression and release gates alongside user-facing improvements, before adding more database behavior or media workflows.
-  - Deliverables: expanded backend/frontend regression coverage, Windows packaging/upgrade checklist, release readiness verification matrix.
-  - Verification target: green automated checks and reproducible release checklist execution.
-3. Phase 3 - T013 classification schema evolution
-  - Why now: safely evolve ratings and tag management after identifying broader workflow friction.
-  - Deliverables: multi-dimension ratings, tag normalization and suggestion support, explicit management of unused tag definitions, migration-safe classification versioning.
+    - `T029`: background thumbnail + archive hierarchy job pipeline, local SQLite `WAL` + `busy_timeout` (`D011`), single-pass archive extraction with immediate temp-dir deletion, and maintenance cleanup for leaked `archive_extract*` directories.
+    - `T030`: UI opt-in unchanged-file skip toggle (`D007`), media/archive extension scan filter + quarantine exclusion (`D010`), cached `7z` lookup, separated hash vs thumbnail telemetry, and `image_folder`/`virtual_group`/`archive_virtual` detection and identity preservation across folder moves.
+    - `T033` (conditional): cold-registration and thumbnail-generation throughput optimizations only if real-folder measurements after `T029`/`T030` show a clear bottleneck with worthwhile expected gain.
+  - Verification target: `cargo check`, `cargo test --lib`, `npm run check`, and user-observed cold/warm registration and `%AppData%` disk hygiene on real Windows folders.
+2. Phase 2 - Container-first classification and everyday UI (`T032`, `T028`, `T031`)
+  - Why next: makes adding tags and ratings across `video`, `archive`, `image_folder`, `virtual_group`, and `combined` containers (and individual `image` containers on drill-down) practical for ordinary use.
+  - Deliverables:
+    - `T032`: `container_tags` and `container_ratings` schema + safe migration from `file_tags`/`file_ratings`, container classification/bulk commands, container tag/rating/untagged/unrated search filters, default top-level container browsing, and `T010` duplicate-view linkage.
+    - `T028`: modular tabbed UI shell (`Browse & Search`, `Register`, `Duplicates`, `Maintenance/Diagnostics`), persistent status and background-job progress bar, lazy tab loading, checkbox CSS/`formatBytes`/window title & size defaults, and Diagnostics placement for registration benchmarks.
+    - `T031`: master–detail container inspector with 16-slot preview grid, external `Open File` / `Open Folder` (`tauri-plugin-opener`), tags/rating in result rows, 1-click rating, Save + Next/Previous triage, pagination/sorting/total counts, `Untagged`/`Unrated` filters, and multi-select bulk classification.
+  - Verification target: `cargo check`, `cargo test --lib`, `npm run check`, `npm run build`, and user validation of Windows container classification, preview, and triage workflows.
+3. Phase 3 - First actual operating evaluation checkpoint
+  - Why here: exercise `Register -> Add properties -> Evaluation` end-to-end on the user's real NAS media library before investing in post-evaluation schema evolution or speculative optimizations.
+  - Deliverables: real-library registration, container classification, search, and duplicate review feedback, plus natural tag/rating population for downstream decisions.
+  - Verification target: user confirmation of evaluation outcomes, observed bottlenecks, and post-evaluation priorities.
+4. Phase 4 - `T019` archive video previews
+  - Why first post-evaluation: the user's library contains non-ignorable video-in-archive items; deferred from first evaluation to reach evaluation quickly, then placed at the top of the post-evaluation queue, building on `T029`'s single-extraction archive pipeline.
+  - Deliverables: extracted-video detection, sampled representative frames, deterministic image-versus-video fallback rules aligned with traversal policy from `T012`.
+  - Verification target: backend tests for fallback ordering and skip reasons; user validation on mixed archive datasets.
+5. Phase 5 - `T013` classification schema evolution
+  - Why after evaluation: safely evolve ratings and tag management once real evaluation confirms which dimensions and tag rules are needed.
+  - Deliverables: multi-dimension ratings, tag normalization and suggestion support, explicit management of unused tag definitions (`D008`), migration-safe classification versioning.
   - Verification target: migration and backward-compatibility tests; UI checks for edit and bulk operations.
-4. Phase 4 - T014 evidence-led scale hardening
-  - Why later: performance remains important, but further optimization should follow representative measurements and show expected user impact that justifies complexity; current evidence is mixed and does not establish TB-scale behavior.
+6. Phase 6 - `T014` evidence-led scale hardening
+  - Why after evaluation: resume performance tuning only where evaluation measurements on naturally populated real data identify a bottleneck with a worthwhile expected gain.
   - Deliverables:
     - Repeat full-hash cold-registration measurements on a representative high-file-count Windows library; keep the opt-in unchanged-file mode separate from default correctness behavior.
-    - Profile real tag/rating searches when the library naturally contains a representative tagged/rated population; do not ask the user to manufacture data. Continue profiling remaining path/name substring and listing hot paths before deciding on FTS, more indexes, or other structural changes.
-    - Before implementation, document a measured baseline, the bottleneck, and the expected benefit; defer changes whose repeated results show only marginal or workload-specific gains.
-    - Extend the benchmark corpus and repeat runs toward the intended TB-scale workload, recording file counts, bytes, cache state, throughput, variance, and query result correctness.
-  - Verification target: repeatable current-build measurements, query-plan and result-correctness tests, and green Rust/frontend checks; user-run Windows evidence where the agent environment cannot reproduce the target workload.
-5. Phase 5 - T019 archive video previews
-  - Why later: improves mixed-media archive usability, but is lower urgency than current UI work, release reliability, classification safety, and evidence-led scale work.
-  - Deliverables: extracted-video detection, sampled representative frames, deterministic image-versus-video fallback rules aligned with traversal policy from T012.
-  - Verification target: backend tests for fallback ordering and skip reasons; user validation on mixed archive datasets.
-6. Phase 6 - T021 migration cleanup
-  - Why now-later: perform cleanup only after T013 schema evolution has stabilized for release.
+    - Profile real tag/rating searches once the evaluation library naturally contains a representative tagged/rated population; continue profiling substring and listing hot paths before deciding on FTS, extra indexes, or other structural changes.
+    - Document measured baseline, bottleneck, and expected benefit before implementing; extend benchmarks toward TB-scale workloads with file counts, bytes, cache state, throughput, variance, and correctness checks.
+  - Verification target: repeatable current-build measurements, query-plan and result-correctness tests, and green Rust/frontend checks; user-run Windows evidence where needed.
+7. Phase 7 - `T015` testing and release reliability
+  - Why here: keep targeted automated checks alongside Phases 1–4, then finalize the full Windows packaging, upgrade, and release verification matrix once UX and schema settle post-evaluation.
+  - Deliverables: expanded backend/frontend regression coverage, Windows packaging/upgrade checklist, release readiness verification matrix.
+  - Verification target: green automated checks and reproducible release checklist execution.
+8. Phase 8 - `T023` configurable local app-data storage
+  - Why later: per `D011`, live SQLite + thumbnail cache remain on local storage (local storage has sufficient capacity once `T029` fixes the archive extraction leak). Support relocating live app data to another *local* drive and optional explicit NAS backup/snapshot after schema and migration strategy stabilize.
+  - Deliverables: configurable local app-data root with deterministic initialization/relocation, UNC/SMB live-DB guardrail, and optional explicit backup/snapshot considerations.
+  - Verification target: migration-path checks and user validation of custom local storage-root behavior on Windows.
+9. Phase 9 - `T021` migration cleanup
+  - Why last: perform cleanup only after `T032` and `T013` schema evolutions have stabilized for release.
   - Deliverables: temporary-migration cutover and cleanup.
   - Verification target: fresh-database initialization checks and migration-path checks.
-7. Phase 7 - T023 configurable storage
-  - Why later: custom storage-root behavior adds relocation and initialization risk; define it after migration strategy is stable.
-  - Deliverables: configurable app-data root with deterministic initialization or relocation behavior.
-  - Verification target: migration-path checks and user validation of custom storage-root behavior on Windows.
 Cross-phase execution rules:
 - Preserve D001 and never perform automatic destructive duplicate cleanup.
 - Avoid dependency, plugin, capability, or permission changes without explicit user approval per D004.
@@ -72,6 +89,9 @@ Cross-phase execution rules:
 - Keep TASKS.md synchronized with each implementation milestone and verification run.
 - Record verification succinctly per milestone and avoid repeating unchanged command-pass entries.
 - Keep full-hash registration as the default correctness path per D007; faster optional modes must remain explicit opt-in and separately labeled.
+- Preserve container-first classification semantics per D009 while keeping individual `image` containers classifiable on drill-down.
+- Register only recognized media and archive extensions per D010 and skip `.thumbscontainer_quarantine`.
+- Keep live SQLite DB and thumbnail cache on local storage per D011; never host live SQLite WAL files on SMB/CIFS shares.
 - Do not infer TB-scale performance from the existing 4.48 GB network benchmark or 50,000-file synthetic query test; record dataset size and repeated-sample variance with each conclusion.
 - Keep tasks that require a user-owned Windows dataset or UI check explicitly in progress and waiting; do not silently mark them complete or reorder around their evidence requirements.
 
@@ -263,7 +283,7 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
 - Remaining:
   - None.
 - Notes:
-  - None.
+  - Commit `7192b34` silently regressed the background thumbnail job queue back to synchronous registration-time execution; restoration is tracked under T029.
 
 ### T010 - Implement safe duplicate management
 
@@ -801,7 +821,7 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
 - Remaining:
   - All implementation and verification remain.
 - Notes:
-  - None.
+  - Deferred from the first operating evaluation checkpoint to reach evaluation quickly, but placed as the first high-priority post-evaluation task (Phase 4) because the target library contains non-ignorable video-in-archive items; builds on T029's single-extraction archive pipeline.
 
 ### T020 - Create archive-derived virtual container hierarchies
 
@@ -899,7 +919,8 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
 - Remaining:
   - All implementation and verification remain.
 - Notes:
-  - Priority is lower than current main functionality tasks.
+  - Priority is lower than current main functionality tasks and deferred past the first operating evaluation checkpoint.
+  - Per D011, live SQLite DB and thumbnail cache stay on local storage (local storage has sufficient capacity once T029 fixes the archive-extraction leak); future T023 should target alternate local drives, warn against UNC/SMB paths for live SQLite DBs, and consider explicit DB backup/snapshot to NAS if portability is desired.
 
 ### T024 - Improve registration performance for network storage
 
@@ -1057,25 +1078,128 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
   - This task is intentionally separated from T013 to deliver immediate search usability and latency improvements for large libraries before broader classification-schema expansion.
   - User feedback: the previous Classification UI was painful for ordinary use. The tag-specific polish is user-confirmed; cross-application usability is tracked separately in T028.
 
-### T028 - Improve overall UI usability
+### T028 - Restructure UI shell, navigation, and baseline ergonomics
 
 - Status: pending
-- Objective: Improve everyday usability across the application, not only tag-related workflows.
+- Objective: Replace the single-scroll developer prototype layout with a modular, everyday tabbed shell and fix baseline layout/ergonomic defects.
 - Scope:
-  - Review registration, Search and results, Classification, container browsing, duplicates, and maintenance workflows for concrete friction.
-  - Prioritize improvements by user impact and implementation risk; break substantial areas into focused tasks rather than bundling a broad redesign.
-  - Preserve accessibility, responsive layouts, and visible, actionable operation feedback.
+  - Split `src/routes/+page.svelte` into modular components behind clear top-level navigation (`Browse & Search`, `Register`, `Duplicates`, `Maintenance/Diagnostics`).
+  - Add a persistent top/bottom status and background-job progress bar visible across all views, and lazy-load data for inactive tabs.
+  - Fix global CSS (`input { width: 100%; }` breaking checkboxes), format byte sizes with `formatBytes()`, update app title and default window dimensions in `tauri.conf.json`, and relocate registration benchmark telemetry into Diagnostics.
 - Acceptance criteria:
-  - The review produces a prioritized, evidence-based set of UI improvements.
-  - Implemented slices pass relevant frontend checks and receive Windows UI verification where required.
+  - Core workflows are organized into focused views without cluttering everyday browsing/classification, and responsive accessibility/error reporting are preserved.
+  - Configured frontend checks and build pass, and Windows UI verification confirms the updated shell.
 - Implemented:
   - None; the tag editor improvements remain tracked under T027.
 - Verification:
   - Not run.
 - Remaining:
-  - Review the core workflows, confirm the most disruptive friction points, and implement focused improvements in priority order.
+  - Implement modular tabbed shell, persistent status/job bar, lazy tab loading, CSS/formatting/window-default fixes, and Diagnostics relocation.
 - Notes:
-  - Prior candidate issues noted in T014 include thumbnail consistency, checkbox layout, long-result pagination, benchmark-list growth, and rating input affordance; treat these as review prompts, not confirmed or exhaustive defects.
+  - Re-scoped from the original broad UI umbrella into the shell/ergonomics slice (Phase 2); integrated preview, external open, and classification triage UI are tracked in T031, and container-first classification backend/search work is tracked in T032.
+
+### T029 - Restore background thumbnail and archive job pipeline and fix archive extraction leak
+
+- Status: pending
+- Objective: Decouple heavy thumbnail generation and archive extraction from registration while eliminating unbounded `%AppData%` disk leaks and enabling safe concurrent DB access.
+- Scope:
+  - Restore a serialized background worker queue (`D002`) for video/image/archive thumbnails and archive virtual hierarchy construction so `register_folder` completes after hashing and core DB metadata persistence.
+  - Enable SQLite `PRAGMA journal_mode = WAL` and `PRAGMA busy_timeout` in `open_db` for safe concurrent UI and background job access on local storage (`D011`).
+  - Consolidate archive thumbnail generation and archive virtual-hierarchy construction into a single `7z` extraction pass per archive and delete temporary `archive_extract*` directories immediately on completion or failure.
+  - Add maintenance cleanup (and inspect reporting) for previously leaked `archive_extract` and `archive_extract_virtual` directories under `%AppData%`.
+- Acceptance criteria:
+  - Registration returns after metadata persistence while background thumbnail/archive jobs report progress, final counts, and last-error details without blocking UI reads/edits.
+  - Temporary archive extraction directories do not accumulate after registration/backfill, and Maintenance can detect and clean previously leaked extraction directories.
+  - Relevant Rust and frontend checks pass, and Windows verification confirms responsiveness, progress reporting, and `%AppData%` disk hygiene.
+- Implemented:
+  - None.
+- Verification:
+  - Not run.
+- Remaining:
+  - All implementation and verification remain.
+- Notes:
+  - Addresses the silent regression of T009/D002 introduced in commit `7192b34`.
+
+### T030 - Add UI registration performance controls, media-only filtering, and folder-container identity preservation
+
+- Status: pending
+- Objective: Expose incremental-scan controls in the UI, restrict scanning to target media/archive files, and preserve `image_folder`/`virtual_group`/`archive_virtual` container identities across moves and rebuilds.
+- Scope:
+  - Expose an opt-in `Skip unchanged (path + size + modified)` toggle in the Register UI while keeping full-hash registration as the default correctness path (`D007`).
+  - Filter folder scans to recognized media and archive extensions (`D010`) and skip `.thumbscontainer_quarantine` directories.
+  - Cache `find_archive_extractor()` lookup instead of probing `7z -h` per archive, and keep hashing timing separate from background thumbnail timing in registration telemetry.
+  - Fix `image_folder` vs `virtual_group` detection (real subdir check and ignoring non-media files), preserve `image_folder`/`virtual_group` `container_id` across folder moves/renames (matching via moved child image containers) and in-place type flips, and stabilize `archive_virtual` container IDs by `(archive_container_id, virtual_path)` on rebuild.
+- Acceptance criteria:
+  - Opt-in unchanged-file skip accelerates warm UI re-registration without altering default full-hash semantics.
+  - Non-media files and `.thumbscontainer_quarantine` are excluded from registration, and `image_folder` containers retain identity across folder moves/renames.
+  - Relevant Rust tests, frontend checks, and real-folder cold/warm Windows measurements pass.
+- Implemented:
+  - None.
+- Verification:
+  - Not run.
+- Remaining:
+  - All implementation and verification remain.
+- Notes:
+  - Prerequisite for preserving container-level tags/ratings (`T032`/`D009`) when image folders move on disk.
+
+### T031 - Build integrated container preview, external-open, and classification triage UI
+
+- Status: pending
+- Objective: Make browsing, previewing, opening, and classifying containers practical for everyday real-library use.
+- Scope:
+  - Build a master–detail container Browse/Search inspector showing display name, source path, formatted size, created datetime, full thumbnail or 16-slot preview grid, and `Open File` / `Open Folder` actions via existing `tauri-plugin-opener` (`opener:default`).
+  - Display tags and rating directly in result rows; provide 1-click rating buttons with clear control, tag chips with prefix picker, and keyboard-friendly Save + Next/Previous item stepping.
+  - Add pagination (or load-more) with total match counts and sorting, `Untagged` / `Unrated` filters, and multi-select bulk tag/rating assignment.
+- Acceptance criteria:
+  - Users can inspect previews, open media externally or reveal containing folders, filter untagged/unrated items, step through results, and bulk-assign tags/ratings cleanly.
+  - Configured frontend checks/build pass and Windows UI verification confirms the triage workflow.
+- Implemented:
+  - None.
+- Verification:
+  - Not run.
+- Remaining:
+  - All implementation and verification remain.
+- Notes:
+  - Uses already-permitted `tauri-plugin-opener` (`opener:default`) without requiring new dependencies or capabilities (`D004`).
+
+### T032 - Move classification to container-first model with migration and container search filters
+
+- Status: pending
+- Objective: Unify classification (`tags` and `ratings`) on containers (`video`, `archive`, `image_folder`, `virtual_group`, `combined`, `archive_virtual`, and individual `image` containers) with migration-safe persistence and search support.
+- Scope:
+  - Add `container_tags` and `container_ratings` tables (with appropriate indexes) and migrate existing `file_tags`/`file_ratings` via `file_containers` in a backward-compatible, migration-safe way (`D009`).
+  - Support classifying containers individually and in bulk across all container types, including individual `image` containers on drill-down.
+  - Extend container search and listing to filter by tags, minimum rating, and untagged/unrated state, defaulting Browse/Search to top-level work containers (hiding child `image` containers inside `image_folder`/`virtual_group` unless expanded or explicitly included), while keeping `T010` duplicate comparison linked to file-container tags/ratings.
+- Acceptance criteria:
+  - Existing `file_tags` and `file_ratings` migrate cleanly to container classification without data loss.
+  - Container search supports tag, rating, and untagged/unrated filters across `image_folder`, `archive`, `video`, `virtual_group`, and `combined` containers, and duplicate comparison continues displaying file tags/ratings.
+  - Backend migration/search tests and frontend checks pass, and Windows verification confirms `image_folder` and archive classification parity.
+- Implemented:
+  - None.
+- Verification:
+  - Not run.
+- Remaining:
+  - All implementation and verification remain.
+- Notes:
+  - See `D009` for container-first semantics and individual `image` container behavior.
+
+### T033 - Optimize cold-registration and thumbnail-generation throughput if measurements warrant it
+
+- Status: pending
+- Objective: Improve cold-registration and background thumbnail-generation throughput only if post-`T029`/`T030` real-folder measurements identify a clear bottleneck.
+- Scope:
+  - Measure real-folder cold hashing and background thumbnail generation after `T029` and `T030` are in place.
+  - If warranted by measurements, implement targeted throughput gains (for example, bounded concurrency, fewer `ffmpeg` process spawns per video, or faster static-image thumbnailing) while keeping registration correctness and UI responsiveness intact.
+- Acceptance criteria:
+  - Any optimization is preceded by a measured baseline from `T029`/`T030` and demonstrates worthwhile improvement on representative real folders without breaking correctness or cancellation.
+- Implemented:
+  - None.
+- Verification:
+  - Not run.
+- Remaining:
+  - Contingent on post-`T029`/`T030` measurement results.
+- Notes:
+  - Conditional Phase 1 follow-up; skip if `T029` + `T030` throughput is already sufficient to reach Phase 2 and evaluation.
 
 ## Decisions
 
@@ -1167,6 +1291,42 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
   - Preserve unassigned tag definitions by default.
   - Any future deletion UI must target the explicitly selected unused tag and clearly confirm the action; do not implement automatic pruning.
 - Related tasks: T013
+
+### D009 - Adopt container-first classification while keeping individual image containers classifiable
+
+- Date: 2026-11-30
+- Status: accepted
+- Decision: Attach classification (`tags` and `ratings`) to `containers` rather than directly to `files`, unifying `video`, `archive`, `image_folder`, `virtual_group`, `combined`, `archive_virtual`, and individual `image` containers under one classification model.
+- Rationale: `image_folder` behaves conceptually as an image archive and must support folder-level tags and ratings alongside `archive` and `video` containers; splitting classification only on `files` forces users to tag individual images instead of logical works.
+- Consequences:
+  - Individual `image` containers remain classifiable when expanded or targeted directly (because each registered image has a 1:1 `image` container), while default Browse/Search shows top-level work containers and hides child `image` containers inside `image_folder`/`virtual_group` unless expanded or explicitly included.
+  - Tags and ratings assigned to an `image_folder` belong to the folder container (preserved across folder moves via `T030`) and are not automatically duplicated onto child `image` files.
+  - Physical duplicate detection and quarantine (`T010`) remain file-level (`files`), reading classification through `file_containers` for duplicate comparison.
+  - Existing `file_tags` and `file_ratings` migrate cleanly to container classification under `T032`.
+- Related tasks: T013, T028, T030, T031, T032
+
+### D010 - Register only recognized media and archive extensions
+
+- Date: 2026-11-30
+- Status: accepted
+- Decision: Limit folder registration to recognized media and archive extensions (video, image, archive) and skip `.thumbscontainer_quarantine` directories.
+- Rationale: Scanning and hashing non-media files (`Thumbs.db`, `desktop.ini`, `.txt`, `.nfo`, etc.) and quarantined folders wastes I/O, clutters the database, and causes pure image folders to be misclassified as `virtual_group` instead of `image_folder`.
+- Consequences:
+  - Non-media files are excluded during registration discovery and are neither hashed nor persisted.
+  - `image_folder` detection evaluates recognized media/archive contents and real subdirectories without OS/metadata clutter demoting image folders.
+  - Additional extensions can be added explicitly when concrete media formats are needed (aligned with `T025`).
+- Related tasks: T025, T030
+
+### D011 - Keep live SQLite database and thumbnail cache on local storage
+
+- Date: 2026-11-30
+- Status: accepted
+- Decision: Keep the live SQLite database (especially with `WAL` mode for concurrent background jobs) and thumbnail cache on local storage rather than network shares (SMB/CIFS).
+- Rationale: SQLite locking and `WAL` shared-memory semantics are unsafe over SMB/CIFS and vulnerable to transient network drops, while thumbnail/page I/O suffers severe network latency compared to local storage (local storage comfortably covers DB and PNG/thumbnail cache sizes once `T029` eliminates the archive extraction leak).
+- Consequences:
+  - Default storage remains local `%AppData%`; `open_db` can safely enable `WAL` and `busy_timeout` for concurrent background thumbnail/archive work (`T029`).
+  - Future configurable storage (`T023`) should target alternate *local* drives, warn against UNC/SMB paths for live databases, and treat any NAS copy as an explicit backup/snapshot (for example, `VACUUM INTO`) rather than a live mount.
+- Related tasks: T023, T029
 
 ## Blocked items
 
