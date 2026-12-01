@@ -16,19 +16,19 @@ Develop a Windows desktop application for registering, organizing, previewing, c
 The project has a buildable desktop baseline with completed registration, persistence, classification search, container modeling, registration progress controls, image/video/archive previews, thumbnail maintenance, archive diagnostics, archive-derived virtual container hierarchy, combined-container UX and search semantics, and a persisted nested-archive traversal policy. Dedupe flow, creation-datetime persistence/search criteria, network-storage registration baseline tuning, extension targeting, stale-reference repair, and T027 bounded tag-discovery/Classification tag editing are completed and user-confirmed where recorded.
 
 A 2026-11-30 review identified critical gaps before real-library operating evaluation (`Register (performance) -> Add properties (UI) -> Evaluation`):
-- Commit `7192b34` silently regressed T009/D002: thumbnail generation and double archive extraction currently run synchronously inside `register_folder_blocking`, and temporary `archive_extract` / `archive_extract_virtual` directories under `%AppData%` are never deleted.
-- T014's opt-in unchanged-file skip mode is currently CLI-only and not exposed in the desktop UI.
+- Commit `7192b34` silently regressed T009/D002 and leaked temporary `archive_extract` / `archive_extract_virtual` directories under `%AppData%`; **T029 is now completed and user-verified on Windows** (background thumbnail/archive jobs restored, local SQLite WAL + `busy_timeout` enabled, single-pass archive extraction + RAII temp-dir cleanup and Maintenance leaked-dir cleanup verified).
+- T014's opt-in unchanged-file skip mode is currently CLI-only and not exposed in the desktop UI (`T030`).
 - The monolithic single-scroll UI and file-only classification schema block everyday tagging/rating workflows across containers (`image_folder`, `archive`, `video`, `virtual_group`, `combined`).
 
 The agreed execution path moves Phase 1 (`T029`, `T030`) to registration performance and safety, Phase 2 (`T032`, `T028`, `T031`) to container-first classification (`D009`) and an everyday UI, Phase 3 to the first operating evaluation on the user's NAS media library, and Phase 4 (`T019`) to video-in-archive previews immediately post-evaluation, followed by `T013`, `T014`, `T015`, `T023`, and `T021` based on evaluation evidence. Real-library tag/rating measurements remain deferred until natural population during evaluation; do not ask the user to manufacture tag data.
 
 ## Active task
 
-- Task: T029
-- Current step: Task ledger, priorities, and architectural decisions (D009-D011) updated for the `Register -> Add properties -> Evaluation` roadmap.
-- Next step: Implement T029 (restore background thumbnail/archive job queue per D002, enable local SQLite WAL and busy_timeout, consolidate archive extraction to a single pass, and remove temporary archive extraction directories immediately plus maintenance cleanup for leaked dirs).
-- Waiting on: User confirmation to begin implementation (documentation-only update requested before coding).
-- Required action: Confirm when ready to start implementing T029.
+- Task: T030
+- Current step: T029 completed and user-verified; paused before starting T030 so the user can commit T029.
+- Next step: Start T030 after the user commits T029.
+- Waiting on: User commit / go-ahead to begin T030.
+- Required action: Commit T029 if desired and confirm when ready to start T030.
 
 ## Current plan
 
@@ -1100,7 +1100,7 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
 
 ### T029 - Restore background thumbnail and archive job pipeline and fix archive extraction leak
 
-- Status: pending
+- Status: completed
 - Objective: Decouple heavy thumbnail generation and archive extraction from registration while eliminating unbounded `%AppData%` disk leaks and enabling safe concurrent DB access.
 - Scope:
   - Restore a serialized background worker queue (`D002`) for video/image/archive thumbnails and archive virtual hierarchy construction so `register_folder` completes after hashing and core DB metadata persistence.
@@ -1112,11 +1112,26 @@ Use stable IDs. Append newly discovered work using the next unused ID. Never reu
   - Temporary archive extraction directories do not accumulate after registration/backfill, and Maintenance can detect and clean previously leaked extraction directories.
   - Relevant Rust and frontend checks pass, and Windows verification confirms responsiveness, progress reporting, and `%AppData%` disk hygiene.
 - Implemented:
-  - None.
+  - Added `configure_db_connection` in `open_db` enabling `busy_timeout` (`5,000 ms`), `PRAGMA foreign_keys = ON`, and `PRAGMA journal_mode = WAL`.
+  - Added RAII `TempExtractDir` with active extraction directory tracking (`active_archive_extract_dirs`) so temporary extraction folders delete automatically on completion or error.
+  - Consolidated archive thumbnail generation (`generate_archive_thumbnail_set_from_extracted_dir`) and archive virtual hierarchy construction (`rebuild_archive_virtual_hierarchy_from_extracted_dir`) into a single `7z` extraction pass (`extract_archive_to_temp_dir` + `process_archive_thumbnails_and_virtual_hierarchy`), while preserving cleanup on `generate_archive_thumbnail_set` (backfill) and `rebuild_archive_virtual_hierarchy` (archive moves).
+  - Extended `ThumbnailMaintenanceResult`, `inspect_thumbnail_cache`, `cleanup_thumbnail_cache`, and frontend maintenance reporting (`stale_archive_extract_dirs`, `removed_archive_extract_dirs`) to detect and remove previously leaked `archive_extract` and `archive_extract_virtual` directories without touching active extractions.
+  - Restored `ThumbnailJobQueue` (`enqueue_job`, `pop_job`, `ensure_worker`), `thumbnail-job-progress` event emission, `process_thumbnail_job`, `process_thumbnail_file_task`, `enqueue_thumbnail_task`, and debug failure marker injection (`THUMBS_BG_FAIL_MARKER` / `__fail_bg__`), decoupling heavy thumbnail and archive hierarchy work from `register_folder_blocking` into `register_folder` background jobs.
+  - Hardened the frontend `thumbnail-job-progress` listener in `src/routes/+page.svelte` to ignore only stale out-of-order job IDs without dropping updates if `folderPath` changes while a job runs.
+  - Added 5 unit tests covering WAL/busy_timeout/FK configuration, RAII temp-dir cleanup, active-safe stale extract cleanup, FIFO job queue/task kind mapping, and debug failure-marker matching.
 - Verification:
-  - Not run.
+  - `cargo check` (in `src-tauri`): passed (0 errors, 0 warnings).
+  - `cargo test --lib` (in `src-tauri`): passed (`46 passed; 0 failed; 16 ignored`).
+  - `npm run check`: passed (`svelte-check found 0 errors and 0 warnings`).
+  - `npm run build`: passed (production static build written to `build`).
+  - User verification on Windows desktop (`2026-12-01`):
+    - `Inspect thumbnails` reported `14570` referenced files, `1172` orphaned cache files, and `271` stale extract dirs (`141` in `archive_extract`, `130` in `archive_extract_virtual`), matching disk state.
+    - `Cleanup thumbnails` removed `1172` orphan files and `271` stale extract dirs (`archive_extract_virtual` removed, `archive_extract` emptied; remaining stale/orphan counts `0`).
+    - Registering a 3-file folder (image, archive, video; `13.9 MB` hashed in `1.47 s`) queued `4` tasks and background job finished `4/4 succeeded, 0 failed` with previews shown.
+    - Adding a `1.7 GB` video and re-registering queued `2` tasks and background job finished `2/2 succeeded, 0 failed` with previews shown (background progress status appeared briefly before completion; long in-flight UI interaction was not tested due to short thumbnail duration).
+    - Post-run `archive_extract` contained no subdirs, `Inspect thumbnails` reported `14634` referenced files with `0` orphan cache files and `0` stale extract dirs, and no console errors occurred.
 - Remaining:
-  - All implementation and verification remain.
+  - None.
 - Notes:
   - Addresses the silent regression of T009/D002 introduced in commit `7192b34`.
 

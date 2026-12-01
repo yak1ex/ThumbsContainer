@@ -180,9 +180,11 @@
     missing_file_thumbnail_records: number;
     missing_container_thumbnail_records: number;
     orphaned_cache_files: number;
+    stale_archive_extract_dirs: number;
     removed_file_thumbnail_records: number;
     removed_container_thumbnail_records: number;
     removed_orphaned_cache_files: number;
+    removed_archive_extract_dirs: number;
   };
 
   type StaleReferenceRepairSummary = {
@@ -875,7 +877,7 @@
 
   function describeMaintenanceResult(result: ThumbnailMaintenanceResult): string {
     const modeLabel = result.dry_run ? "Inspection" : "Cleanup";
-    return `${modeLabel} finished. Referenced ${result.referenced_thumbnail_files} file(s), missing file records ${result.missing_file_thumbnail_records}, missing container records ${result.missing_container_thumbnail_records}, orphaned cache files ${result.orphaned_cache_files}. Removed file records ${result.removed_file_thumbnail_records}, removed container records ${result.removed_container_thumbnail_records}, removed orphan files ${result.removed_orphaned_cache_files}.`;
+    return `${modeLabel} finished. Referenced ${result.referenced_thumbnail_files} file(s), missing file records ${result.missing_file_thumbnail_records}, missing container records ${result.missing_container_thumbnail_records}, orphaned cache files ${result.orphaned_cache_files}, stale extract dirs ${result.stale_archive_extract_dirs}. Removed file records ${result.removed_file_thumbnail_records}, removed container records ${result.removed_container_thumbnail_records}, removed orphan files ${result.removed_orphaned_cache_files}, removed extract dirs ${result.removed_archive_extract_dirs}.`;
   }
 
   function describeStaleRepairResult(result: StaleReferenceRepairSummary): string {
@@ -1561,11 +1563,11 @@
 
     void listen<ThumbnailJobProgress>("thumbnail-job-progress", (event) => {
       const payload = event.payload;
-      if (payload.folder_path !== folderPath) {
-        return;
-      }
-      const activeJobId = lastResult?.background_job_id ?? null;
-      if (activeJobId !== null && payload.job_id !== activeJobId) {
+      if (
+        backgroundJobProgress &&
+        !backgroundJobProgress.done &&
+        payload.job_id < backgroundJobProgress.job_id
+      ) {
         return;
       }
 
@@ -2402,9 +2404,11 @@
         <p>Missing file records: <strong>{lastMaintenance.missing_file_thumbnail_records}</strong></p>
         <p>Missing container records: <strong>{lastMaintenance.missing_container_thumbnail_records}</strong></p>
         <p>Orphan cache files: <strong>{lastMaintenance.orphaned_cache_files}</strong></p>
+        <p>Stale extract dirs: <strong>{lastMaintenance.stale_archive_extract_dirs}</strong></p>
         <p>Removed file records: <strong>{lastMaintenance.removed_file_thumbnail_records}</strong></p>
         <p>Removed container records: <strong>{lastMaintenance.removed_container_thumbnail_records}</strong></p>
         <p>Removed orphan files: <strong>{lastMaintenance.removed_orphaned_cache_files}</strong></p>
+        <p>Removed extract dirs: <strong>{lastMaintenance.removed_archive_extract_dirs}</strong></p>
         <p>Mode: <strong>{lastMaintenance.dry_run ? "Inspect" : "Cleanup"}</strong></p>
       </div>
     {/if}

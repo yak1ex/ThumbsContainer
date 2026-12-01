@@ -7,14 +7,17 @@ use std::env;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 use walkdir::WalkDir;
 
 const REGISTER_CANCELLED: &str = "register_cancelled";
+const THUMBNAIL_JOB_PROGRESS_EVENT: &str = "thumbnail-job-progress";
+const DEFAULT_BG_FAIL_MARKER: &str = "__fail_bg__";
+const DB_BUSY_TIMEOUT_MS: u64 = 5_000;
 const ARCHIVE_VIRTUAL_DEFAULT_NESTED_DEPTH: usize = 2;
 const ARCHIVE_VIRTUAL_MAX_NESTED_DEPTH: usize = 10;
 const DB_PATH_OVERRIDE_ENV: &str = "THUMBSCONTAINER_DB_PATH_OVERRIDE";
@@ -39,6 +42,68 @@ struct RegisterResult {
     processing_elapsed_ms: u64,
     postprocess_elapsed_ms: u64,
     total_elapsed_ms: u64,
+}
+
+#[derive(Serialize, Clone)]
+struct ThumbnailJobProgress {
+    job_id: u64,
+    folder_path: String,
+    total_tasks: usize,
+    completed_tasks: usize,
+    succeeded_tasks: usize,
+    failed_tasks: usize,
+    current_item: Option<String>,
+    last_error: Option<String>,
+    done: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ThumbnailTaskKind {
+    Image,
+    Video,
+    Archive,
+}
+
+#[derive(Clone)]
+struct ThumbnailFileTask {
+    file_id: i64,
+    container_id: i64,
+    file_path: String,
+    file_hash: String,
+    file_size: i64,
+    kind: ThumbnailTaskKind,
+}
+
+#[derive(Clone)]
+enum BackgroundThumbnailTask {
+    Generate(ThumbnailFileTask),
+    RebuildGroups {
+        folder_path: String,
+        max_slots: i64,
+    },
+}
+
+struct ThumbnailJob {
+    id: u64,
+    folder_path: String,
+    tasks: Vec<BackgroundThumbnailTask>,
+}
+
+#[derive(Default)]
+struct ThumbnailJobQueueInner {
+    jobs: Mutex<VecDeque<ThumbnailJob>>,
+    worker_running: AtomicBool,
+    next_job_id: AtomicU64,
+}
+
+#[derive(Clone, Default)]
+struct ThumbnailJobQueue {
+    inner: Arc<ThumbnailJobQueueInner>,
+}
+
+struct RegisterBlockingOutcome {
+    result: RegisterResult,
+    thumbnail_tasks: Vec<BackgroundThumbnailTask>,
 }
 
 #[derive(Clone)]
@@ -282,9 +347,11 @@ struct ThumbnailMaintenanceResult {
     missing_file_thumbnail_records: usize,
     missing_container_thumbnail_records: usize,
     orphaned_cache_files: usize,
+    stale_archive_extract_dirs: usize,
     removed_file_thumbnail_records: usize,
     removed_container_thumbnail_records: usize,
     removed_orphaned_cache_files: usize,
+    removed_archive_extract_dirs: usize,
 }
 
 #[derive(Serialize)]
@@ -519,6 +586,17 @@ fn parse_registration_benchmark_cli_args(
     Ok(Some(options))
 }
 
+fn configure_db_connection(conn: &Connection) -> Result<(), String> {
+    conn.busy_timeout(Duration::from_millis(DB_BUSY_TIMEOUT_MS))
+        .map_err(|e| format!("failed to configure db busy_timeout: {e}"))?;
+    conn.execute("PRAGMA foreign_keys = ON", [])
+        .map_err(|e| format!("failed to enable foreign keys: {e}"))?;
+    let _mode: String = conn
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .map_err(|e| format!("failed to enable WAL journal mode: {e}"))?;
+    Ok(())
+}
+
 fn open_db(app: &tauri::AppHandle) -> Result<Connection, String> {
     let db_path = if let Ok(override_path) = env::var(DB_PATH_OVERRIDE_ENV) {
         let trimmed = override_path.trim();
@@ -544,8 +622,7 @@ fn open_db(app: &tauri::AppHandle) -> Result<Connection, String> {
     }
 
     let conn = Connection::open(db_path).map_err(|e| format!("failed to open db: {e}"))?;
-    conn.execute("PRAGMA foreign_keys = ON", [])
-        .map_err(|e| format!("failed to enable foreign keys: {e}"))?;
+    configure_db_connection(&conn)?;
     Ok(conn)
 }
 
@@ -1153,13 +1230,137 @@ fn list_thumbnail_cache_files(app: &tauri::AppHandle) -> Result<Vec<PathBuf>, St
     Ok(files)
 }
 
+static TEMP_EXTRACT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn active_archive_extract_dirs() -> &'static Mutex<HashSet<PathBuf>> {
+    static ACTIVE_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    ACTIVE_DIRS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct TempExtractDir {
+    path: PathBuf,
+}
+
+impl TempExtractDir {
+    fn create_under(base_dir: &Path, prefix: &str) -> Result<Self, String> {
+        std::fs::create_dir_all(base_dir)
+            .map_err(|e| format!("failed to create archive extraction base dir {:?}: {e}", base_dir))?;
+
+        let seq = TEMP_EXTRACT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = base_dir.join(format!("{prefix}_{}_{}", std::process::id(), seq));
+
+        if let Ok(mut active) = active_archive_extract_dirs().lock() {
+            active.insert(dir.clone());
+        }
+
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            if let Ok(mut active) = active_archive_extract_dirs().lock() {
+                active.remove(&dir);
+            }
+            return Err(format!("failed to create archive extraction dir {:?}: {err}", dir));
+        }
+
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempExtractDir {
+    fn drop(&mut self) {
+        if self.path.exists() {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+        if let Ok(mut active) = active_archive_extract_dirs().lock() {
+            active.remove(&self.path);
+        }
+    }
+}
+
+fn list_stale_archive_extract_dirs_in_root(app_data_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let active_snapshot: HashSet<PathBuf> = active_archive_extract_dirs()
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+
+    let mut stale = Vec::new();
+    for subdir in ["archive_extract", "archive_extract_virtual"] {
+        let parent = app_data_dir.join(subdir);
+        if !parent.exists() || !parent.is_dir() {
+            continue;
+        }
+        let entries = std::fs::read_dir(&parent)
+            .map_err(|e| format!("failed to read archive extraction dir {:?}: {e}", parent))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("failed to read archive extraction entry: {e}"))?;
+            let path = entry.path();
+            if !active_snapshot.contains(&path) {
+                stale.push(path);
+            }
+        }
+    }
+
+    Ok(stale)
+}
+
+fn cleanup_stale_archive_extract_dirs_in_root(app_data_dir: &Path) -> Result<usize, String> {
+    let stale_paths = list_stale_archive_extract_dirs_in_root(app_data_dir)?;
+    let mut removed = 0usize;
+
+    for path in stale_paths {
+        if path.is_dir() {
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => removed += 1,
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "failed to remove stale archive extraction dir {:?}: {err}",
+                        path
+                    ));
+                }
+            }
+        } else {
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "failed to remove stale archive extraction file {:?}: {err}",
+                        path
+                    ));
+                }
+            }
+        }
+    }
+
+    let legacy_virtual_dir = app_data_dir.join("archive_extract_virtual");
+    if legacy_virtual_dir.exists() && legacy_virtual_dir.is_dir() {
+        let is_empty = std::fs::read_dir(&legacy_virtual_dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if is_empty {
+            let _ = std::fs::remove_dir(&legacy_virtual_dir);
+        }
+    }
+
+    Ok(removed)
+}
+
 fn build_thumbnail_maintenance_result(
     conn: &Connection,
     cache_files: &[PathBuf],
+    stale_archive_extract_dirs: usize,
     dry_run: bool,
     removed_file_thumbnail_records: usize,
     removed_container_thumbnail_records: usize,
     removed_orphaned_cache_files: usize,
+    removed_archive_extract_dirs: usize,
 ) -> Result<ThumbnailMaintenanceResult, String> {
     let referenced_paths = collect_referenced_thumbnail_paths(conn)?;
     let missing_file_thumbnail_records = collect_missing_file_thumbnail_record_ids(conn)?;
@@ -1175,9 +1376,11 @@ fn build_thumbnail_maintenance_result(
         missing_file_thumbnail_records: missing_file_thumbnail_records.len(),
         missing_container_thumbnail_records: missing_container_thumbnail_records.len(),
         orphaned_cache_files,
+        stale_archive_extract_dirs,
         removed_file_thumbnail_records,
         removed_container_thumbnail_records,
         removed_orphaned_cache_files,
+        removed_archive_extract_dirs,
     })
 }
 
@@ -1269,23 +1472,25 @@ fn find_archive_extractor() -> Option<&'static str> {
     None
 }
 
-fn generate_archive_thumbnail_set(
+enum ArchiveExtractOutcome {
+    Extracted {
+        dir: TempExtractDir,
+        extractor: &'static str,
+    },
+    Skipped(String),
+}
+
+fn extract_archive_to_temp_dir(
     app: &tauri::AppHandle,
     archive_path: &str,
     file_hash: &str,
     size: i64,
-    slots: i64,
-) -> Result<(Vec<(i64, String)>, Option<String>), String> {
-    if slots <= 0 {
-        return Ok((Vec::new(), Some("no thumbnail slots requested".to_string())));
-    }
-
+) -> Result<ArchiveExtractOutcome, String> {
     let extractor = match find_archive_extractor() {
         Some(v) => v,
         None => {
-            return Ok((
-                Vec::new(),
-                Some("archive extractor not found (7z/7za)".to_string()),
+            return Ok(ArchiveExtractOutcome::Skipped(
+                "archive extractor not found (7z/7za)".to_string(),
             ));
         }
     };
@@ -1294,29 +1499,39 @@ fn generate_archive_thumbnail_set(
         .path()
         .app_data_dir()
         .map_err(|e| format!("failed to resolve app data dir: {e}"))?;
-    let extract_dir = app_data
-        .join("archive_extract")
-        .join(format!("{file_hash}_{size}"));
-
-    if extract_dir.exists() {
-        let _ = std::fs::remove_dir_all(&extract_dir);
-    }
-    std::fs::create_dir_all(&extract_dir)
-        .map_err(|e| format!("failed to create archive extraction dir {:?}: {e}", extract_dir))?;
+    let extract_dir =
+        TempExtractDir::create_under(&app_data.join("archive_extract"), &format!("{file_hash}_{size}"))?;
 
     let extract_status = std::process::Command::new(extractor)
         .arg("x")
         .arg("-y")
-        .arg(format!("-o{}", extract_dir.to_string_lossy()))
+        .arg(format!("-o{}", extract_dir.path().to_string_lossy()))
         .arg(archive_path)
         .output();
 
     match extract_status {
-        Ok(output) if output.status.success() => {}
-        _ => return Ok((Vec::new(), Some("archive extraction failed".to_string()))),
+        Ok(output) if output.status.success() => Ok(ArchiveExtractOutcome::Extracted {
+            dir: extract_dir,
+            extractor,
+        }),
+        _ => Ok(ArchiveExtractOutcome::Skipped(
+            "archive extraction failed".to_string(),
+        )),
+    }
+}
+
+fn generate_archive_thumbnail_set_from_extracted_dir(
+    app: &tauri::AppHandle,
+    extract_dir: &Path,
+    file_hash: &str,
+    size: i64,
+    slots: i64,
+) -> Result<(Vec<(i64, String)>, Option<String>), String> {
+    if slots <= 0 {
+        return Ok((Vec::new(), Some("no thumbnail slots requested".to_string())));
     }
 
-    let scan = scan_archive_extracted_images(&extract_dir)?;
+    let scan = scan_archive_extracted_images(extract_dir)?;
     let mut image_candidates = scan.image_candidates;
     if image_candidates.is_empty() {
         let sampled = if scan.sampled_extensions.is_empty() {
@@ -1374,6 +1589,25 @@ fn generate_archive_thumbnail_set(
     }
 
     Ok((generated, None))
+}
+
+fn generate_archive_thumbnail_set(
+    app: &tauri::AppHandle,
+    archive_path: &str,
+    file_hash: &str,
+    size: i64,
+    slots: i64,
+) -> Result<(Vec<(i64, String)>, Option<String>), String> {
+    if slots <= 0 {
+        return Ok((Vec::new(), Some("no thumbnail slots requested".to_string())));
+    }
+
+    let extract_dir = match extract_archive_to_temp_dir(app, archive_path, file_hash, size)? {
+        ArchiveExtractOutcome::Extracted { dir, .. } => dir,
+        ArchiveExtractOutcome::Skipped(reason) => return Ok((Vec::new(), Some(reason))),
+    };
+
+    generate_archive_thumbnail_set_from_extracted_dir(app, extract_dir.path(), file_hash, size, slots)
 }
 
 struct ArchiveImageScanResult {
@@ -2208,50 +2442,21 @@ fn persist_archive_virtual_hierarchy(
     Ok(id_by_virtual_path)
 }
 
-fn rebuild_archive_virtual_hierarchy(
+fn rebuild_archive_virtual_hierarchy_from_extracted_dir(
     app: &tauri::AppHandle,
     conn: &Connection,
     archive_container_id: i64,
     archive_source_path: &str,
     file_hash: &str,
     file_size: i64,
-) -> Result<(), String> {
+    extractor: &str,
+    extract_dir: &Path,
+) -> Result<usize, String> {
     let nested_depth_limit = archive_traversal_depth_for_connection(conn)?;
-    let extractor = match find_archive_extractor() {
-        Some(v) => v,
-        None => return Ok(()),
-    };
-
-    let app_data = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("failed to resolve app data dir: {e}"))?;
-    let extract_dir = app_data
-        .join("archive_extract_virtual")
-        .join(format!("{file_hash}_{file_size}"));
-
-    if extract_dir.exists() {
-        let _ = std::fs::remove_dir_all(&extract_dir);
-    }
-    std::fs::create_dir_all(&extract_dir)
-        .map_err(|e| format!("failed to create archive virtual extraction dir {:?}: {e}", extract_dir))?;
-
-    let extract_status = std::process::Command::new(extractor)
-        .arg("x")
-        .arg("-y")
-        .arg(format!("-o{}", extract_dir.to_string_lossy()))
-        .arg(archive_source_path)
-        .output();
-
-    match extract_status {
-        Ok(output) if output.status.success() => {}
-        _ => return Ok(()),
-    }
-
-    let entries = collect_archive_virtual_media_entries(extractor, &extract_dir, nested_depth_limit);
+    let entries = collect_archive_virtual_media_entries(extractor, extract_dir, nested_depth_limit);
     if entries.is_empty() {
         persist_archive_virtual_hierarchy(conn, archive_container_id, archive_source_path, &[])?;
-        return Ok(());
+        return Ok(0);
     }
 
     let mut tree = build_archive_virtual_tree(&entries);
@@ -2262,6 +2467,7 @@ fn rebuild_archive_virtual_hierarchy(
 
     let mut nodes: Vec<ArchiveVirtualPersistNode> = Vec::new();
     collect_archive_virtual_nodes(&tree, ".", None, 0, &mut nodes);
+    let node_count = nodes.len();
     let id_by_virtual_path =
         persist_archive_virtual_hierarchy(conn, archive_container_id, archive_source_path, &nodes)?;
 
@@ -2274,7 +2480,37 @@ fn rebuild_archive_virtual_hierarchy(
         &entries,
         &id_by_virtual_path,
         16,
-    )
+    )?;
+
+    Ok(node_count)
+}
+
+fn rebuild_archive_virtual_hierarchy(
+    app: &tauri::AppHandle,
+    conn: &Connection,
+    archive_container_id: i64,
+    archive_source_path: &str,
+    file_hash: &str,
+    file_size: i64,
+) -> Result<(), String> {
+    let (extract_dir, extractor) =
+        match extract_archive_to_temp_dir(app, archive_source_path, file_hash, file_size)? {
+            ArchiveExtractOutcome::Extracted { dir, extractor } => (dir, extractor),
+            ArchiveExtractOutcome::Skipped(_) => return Ok(()),
+        };
+
+    let _ = rebuild_archive_virtual_hierarchy_from_extracted_dir(
+        app,
+        conn,
+        archive_container_id,
+        archive_source_path,
+        file_hash,
+        file_size,
+        extractor,
+        extract_dir.path(),
+    )?;
+
+    Ok(())
 }
 
 fn generate_thumbnail_for_file(
@@ -3447,6 +3683,345 @@ fn emit_register_progress(app: &tauri::AppHandle, progress: &RegisterProgress) {
     let _ = app.emit("register-progress", progress.clone());
 }
 
+fn emit_thumbnail_job_progress(app: &tauri::AppHandle, progress: &ThumbnailJobProgress) {
+    let _ = app.emit(THUMBNAIL_JOB_PROGRESS_EVENT, progress.clone());
+}
+
+impl ThumbnailJobQueue {
+    fn enqueue_job(
+        &self,
+        folder_path: String,
+        tasks: Vec<BackgroundThumbnailTask>,
+    ) -> Result<Option<u64>, String> {
+        if tasks.is_empty() {
+            return Ok(None);
+        }
+
+        let id = self
+            .inner
+            .next_job_id
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+
+        let mut jobs = self
+            .inner
+            .jobs
+            .lock()
+            .map_err(|_| "failed to lock thumbnail job queue".to_string())?;
+        jobs.push_back(ThumbnailJob {
+            id,
+            folder_path,
+            tasks,
+        });
+        Ok(Some(id))
+    }
+
+    fn pop_job(&self) -> Option<ThumbnailJob> {
+        let mut jobs = self.inner.jobs.lock().ok()?;
+        jobs.pop_front()
+    }
+
+    fn ensure_worker(&self, app: tauri::AppHandle) {
+        if self
+            .inner
+            .worker_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+
+        let queue = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let app_handle = app.clone();
+            let queue_for_worker = queue.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                while let Some(job) = queue_for_worker.pop_job() {
+                    process_thumbnail_job(&app_handle, job);
+                }
+            })
+            .await;
+
+            queue.inner.worker_running.store(false, Ordering::SeqCst);
+
+            let has_pending = queue
+                .inner
+                .jobs
+                .lock()
+                .map(|jobs| !jobs.is_empty())
+                .unwrap_or(false);
+            if has_pending {
+                queue.ensure_worker(app);
+            }
+        });
+    }
+}
+
+fn enqueue_thumbnail_task(
+    tasks: &mut Vec<BackgroundThumbnailTask>,
+    file_id: i64,
+    container_id: i64,
+    path_text: &str,
+    hash: &str,
+    size_i64: i64,
+    filename: &str,
+) {
+    let kind = if let Some(v) = detect_thumbnailable_kind(filename) {
+        if v == "video" {
+            Some(ThumbnailTaskKind::Video)
+        } else {
+            Some(ThumbnailTaskKind::Image)
+        }
+    } else if detect_container_type(filename) == "archive" {
+        Some(ThumbnailTaskKind::Archive)
+    } else {
+        None
+    };
+
+    if let Some(kind) = kind {
+        tasks.push(BackgroundThumbnailTask::Generate(ThumbnailFileTask {
+            file_id,
+            container_id,
+            file_path: path_text.to_string(),
+            file_hash: hash.to_string(),
+            file_size: size_i64,
+            kind,
+        }));
+    }
+}
+
+fn background_fail_marker_for_debug() -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+
+    let marker = std::env::var("THUMBS_BG_FAIL_MARKER")
+        .unwrap_or_else(|_| DEFAULT_BG_FAIL_MARKER.to_string())
+        .trim()
+        .to_string();
+
+    if marker.is_empty() {
+        None
+    } else {
+        Some(marker)
+    }
+}
+
+fn injected_background_task_error(file_path: &str) -> Option<String> {
+    let marker = background_fail_marker_for_debug()?;
+    let path_lower = file_path.to_ascii_lowercase();
+    let marker_lower = marker.to_ascii_lowercase();
+    if path_lower.contains(&marker_lower) {
+        Some(format!(
+            "injected background thumbnail failure for testing (marker: {marker})"
+        ))
+    } else {
+        None
+    }
+}
+
+fn process_archive_thumbnails_and_virtual_hierarchy(
+    app: &tauri::AppHandle,
+    conn: &Connection,
+    task: &ThumbnailFileTask,
+) -> Result<(), String> {
+    let (extract_dir, extractor) = match extract_archive_to_temp_dir(
+        app,
+        &task.file_path,
+        &task.file_hash,
+        task.file_size,
+    )? {
+        ArchiveExtractOutcome::Extracted { dir, extractor } => (dir, extractor),
+        ArchiveExtractOutcome::Skipped(reason) => return Err(reason),
+    };
+
+    // Scan archive root images before virtual-hierarchy traversal creates `__nested_archives`.
+    let (slots, skip_reason) = generate_archive_thumbnail_set_from_extracted_dir(
+        app,
+        extract_dir.path(),
+        &task.file_hash,
+        task.file_size,
+        16,
+    )?;
+
+    if !slots.is_empty() {
+        for (slot_index, thumb_path) in &slots {
+            let _ = upsert_container_thumbnail(conn, task.container_id, *slot_index, thumb_path)?;
+        }
+        if let Some((_, primary)) = slots.first() {
+            let _ = upsert_thumbnail(conn, task.file_id, primary)?;
+        }
+    }
+
+    let virtual_node_count = rebuild_archive_virtual_hierarchy_from_extracted_dir(
+        app,
+        conn,
+        task.container_id,
+        &task.file_path,
+        &task.file_hash,
+        task.file_size,
+        extractor,
+        extract_dir.path(),
+    )?;
+
+    if slots.is_empty() && virtual_node_count == 0 {
+        return Err(skip_reason.unwrap_or_else(|| "no archive thumbnails generated".to_string()));
+    }
+
+    Ok(())
+}
+
+fn process_thumbnail_file_task(
+    app: &tauri::AppHandle,
+    conn: &Connection,
+    task: &ThumbnailFileTask,
+) -> Result<(), String> {
+    if let Some(err) = injected_background_task_error(&task.file_path) {
+        return Err(err);
+    }
+
+    if !Path::new(&task.file_path).exists() {
+        return Err("source file does not exist".to_string());
+    }
+
+    match task.kind {
+        ThumbnailTaskKind::Video => {
+            let slots = generate_video_thumbnail_set(
+                app,
+                &task.file_path,
+                &task.file_hash,
+                task.file_size,
+                16,
+            )?;
+            if slots.is_empty() {
+                return Err("no video thumbnails generated".to_string());
+            }
+            for (slot_index, thumb_path) in &slots {
+                let _ = upsert_container_thumbnail(conn, task.container_id, *slot_index, thumb_path)?;
+            }
+            if let Some((_, primary)) = slots.first() {
+                let _ = upsert_thumbnail(conn, task.file_id, primary)?;
+            }
+        }
+        ThumbnailTaskKind::Image => {
+            if let Some(thumbnail_path) = generate_thumbnail_for_file(
+                app,
+                &task.file_path,
+                &task.file_hash,
+                task.file_size,
+                "image",
+            )? {
+                let _ = upsert_thumbnail(conn, task.file_id, &thumbnail_path)?;
+                let _ = upsert_container_thumbnail(conn, task.container_id, 0, &thumbnail_path)?;
+            } else {
+                return Err("no image thumbnail generated".to_string());
+            }
+        }
+        ThumbnailTaskKind::Archive => {
+            process_archive_thumbnails_and_virtual_hierarchy(app, conn, task)?;
+        }
+    }
+
+    conn.execute(
+        "UPDATE containers SET updated_at = datetime('now') WHERE id = ?",
+        [task.container_id],
+    )
+    .map_err(|e| {
+        format!(
+            "failed to update container timestamp for {}: {e}",
+            task.container_id
+        )
+    })?;
+
+    Ok(())
+}
+
+fn process_thumbnail_job(app: &tauri::AppHandle, job: ThumbnailJob) {
+    let total_tasks = job.tasks.len();
+    let mut completed_tasks = 0usize;
+    let mut succeeded_tasks = 0usize;
+    let mut failed_tasks = 0usize;
+    let mut last_error_message: Option<String> = None;
+
+    let conn = match open_db(app) {
+        Ok(conn) => conn,
+        Err(err) => {
+            emit_thumbnail_job_progress(
+                app,
+                &ThumbnailJobProgress {
+                    job_id: job.id,
+                    folder_path: job.folder_path,
+                    total_tasks,
+                    completed_tasks: total_tasks,
+                    succeeded_tasks: 0,
+                    failed_tasks: total_tasks,
+                    current_item: None,
+                    last_error: Some(err),
+                    done: true,
+                },
+            );
+            return;
+        }
+    };
+
+    emit_thumbnail_job_progress(
+        app,
+        &ThumbnailJobProgress {
+            job_id: job.id,
+            folder_path: job.folder_path.clone(),
+            total_tasks,
+            completed_tasks,
+            succeeded_tasks,
+            failed_tasks,
+            current_item: None,
+            last_error: None,
+            done: false,
+        },
+    );
+
+    for task in job.tasks {
+        let current_item = match &task {
+            BackgroundThumbnailTask::Generate(file_task) => Some(file_task.file_path.clone()),
+            BackgroundThumbnailTask::RebuildGroups { folder_path, .. } => {
+                Some(format!("rebuild_group_thumbnails:{folder_path}"))
+            }
+        };
+
+        let task_result = match task {
+            BackgroundThumbnailTask::Generate(file_task) => {
+                process_thumbnail_file_task(app, &conn, &file_task)
+            }
+            BackgroundThumbnailTask::RebuildGroups {
+                folder_path,
+                max_slots,
+            } => rebuild_group_container_thumbnail_slots(&conn, &folder_path, max_slots),
+        };
+
+        completed_tasks += 1;
+        if let Err(err) = task_result {
+            failed_tasks += 1;
+            last_error_message = Some(err);
+        } else {
+            succeeded_tasks += 1;
+        }
+
+        emit_thumbnail_job_progress(
+            app,
+            &ThumbnailJobProgress {
+                job_id: job.id,
+                folder_path: job.folder_path.clone(),
+                total_tasks,
+                completed_tasks,
+                succeeded_tasks,
+                failed_tasks,
+                current_item,
+                last_error: last_error_message.clone(),
+                done: completed_tasks >= total_tasks,
+            },
+        );
+    }
+}
+
 fn find_moved_file_candidate(
     conn: &Connection,
     hash: &str,
@@ -3486,7 +4061,7 @@ fn register_folder_blocking(
     folder_path: &str,
     cancel_flag: Arc<AtomicBool>,
     perf_options: &RegistrationPerfOptions,
-) -> Result<RegisterResult, String> {
+) -> Result<RegisterBlockingOutcome, String> {
     let registration_started = Instant::now();
     let path = Path::new(folder_path);
     if !path.exists() || !path.is_dir() {
@@ -3533,6 +4108,7 @@ fn register_folder_blocking(
         total_elapsed_ms: 0,
     };
 
+    let mut thumbnail_tasks: Vec<BackgroundThumbnailTask> = Vec::new();
     let processing_started = Instant::now();
 
     emit_register_progress(
@@ -3700,56 +4276,15 @@ fn register_folder_blocking(
                 result.updated_containers += 1;
             }
 
-            if let Some(kind) = detect_thumbnailable_kind(&filename) {
-                if kind == "video" {
-                    let slots = generate_video_thumbnail_set(app, &path_text, &hash, size_i64, 16)?;
-                    for (slot_index, thumb_path) in &slots {
-                        let _ = upsert_container_thumbnail(&tx, outcome.container_id, *slot_index, thumb_path)?;
-                    }
-                    if let Some((_, primary)) = slots.first() {
-                        if upsert_thumbnail(&tx, moved_file_id, primary)? {
-                            result.updated_thumbnails += 1;
-                        } else {
-                            result.created_thumbnails += 1;
-                        }
-                    }
-                } else if let Some(thumbnail_path) =
-                    generate_thumbnail_for_file(app, &path_text, &hash, size_i64, kind)?
-                {
-                    if upsert_thumbnail(&tx, moved_file_id, &thumbnail_path)? {
-                        result.updated_thumbnails += 1;
-                    } else {
-                        result.created_thumbnails += 1;
-                    }
-                    let _ = upsert_container_thumbnail(&tx, outcome.container_id, 0, &thumbnail_path)?;
-                }
-            } else if detect_container_type(&filename) == "archive" {
-                let (slots, _) = generate_archive_thumbnail_set(app, &path_text, &hash, size_i64, 16)?;
-                for (slot_index, thumb_path) in &slots {
-                    let _ = upsert_container_thumbnail(&tx, outcome.container_id, *slot_index, thumb_path)?;
-                }
-                if let Some((_, primary)) = slots.first() {
-                    if upsert_thumbnail(&tx, moved_file_id, primary)? {
-                        result.updated_thumbnails += 1;
-                    } else {
-                        result.created_thumbnails += 1;
-                    }
-                }
-
-                if let Err(err) = rebuild_archive_virtual_hierarchy(
-                    app,
-                    &tx,
-                    outcome.container_id,
-                    &path_text,
-                    &hash,
-                    size_i64,
-                ) {
-                    eprintln!(
-                        "archive virtual hierarchy rebuild failed for {}: {}",
-                        path_text, err
-                    );
-                }
-            }
+            enqueue_thumbnail_task(
+                &mut thumbnail_tasks,
+                moved_file_id,
+                outcome.container_id,
+                &path_text,
+                &hash,
+                size_i64,
+                &filename,
+            );
 
             batch_count = batch_count.saturating_add(1);
             if batch_count >= 64 {
@@ -3800,56 +4335,15 @@ fn register_folder_blocking(
                 result.updated_containers += 1;
             }
 
-            if let Some(kind) = detect_thumbnailable_kind(&filename) {
-                if kind == "video" {
-                    let slots = generate_video_thumbnail_set(app, &path_text, &hash, size_i64, 16)?;
-                    for (slot_index, thumb_path) in &slots {
-                        let _ = upsert_container_thumbnail(&tx, outcome.container_id, *slot_index, thumb_path)?;
-                    }
-                    if let Some((_, primary)) = slots.first() {
-                        if upsert_thumbnail(&tx, inserted_file_id, primary)? {
-                            result.updated_thumbnails += 1;
-                        } else {
-                            result.created_thumbnails += 1;
-                        }
-                    }
-                } else if let Some(thumbnail_path) =
-                    generate_thumbnail_for_file(app, &path_text, &hash, size_i64, kind)?
-                {
-                    if upsert_thumbnail(&tx, inserted_file_id, &thumbnail_path)? {
-                        result.updated_thumbnails += 1;
-                    } else {
-                        result.created_thumbnails += 1;
-                    }
-                    let _ = upsert_container_thumbnail(&tx, outcome.container_id, 0, &thumbnail_path)?;
-                }
-            } else if detect_container_type(&filename) == "archive" {
-                let (slots, _) = generate_archive_thumbnail_set(app, &path_text, &hash, size_i64, 16)?;
-                for (slot_index, thumb_path) in &slots {
-                    let _ = upsert_container_thumbnail(&tx, outcome.container_id, *slot_index, thumb_path)?;
-                }
-                if let Some((_, primary)) = slots.first() {
-                    if upsert_thumbnail(&tx, inserted_file_id, primary)? {
-                        result.updated_thumbnails += 1;
-                    } else {
-                        result.created_thumbnails += 1;
-                    }
-                }
-
-                if let Err(err) = rebuild_archive_virtual_hierarchy(
-                    app,
-                    &tx,
-                    outcome.container_id,
-                    &path_text,
-                    &hash,
-                    size_i64,
-                ) {
-                    eprintln!(
-                        "archive virtual hierarchy rebuild failed for {}: {}",
-                        path_text, err
-                    );
-                }
-            }
+            enqueue_thumbnail_task(
+                &mut thumbnail_tasks,
+                inserted_file_id,
+                outcome.container_id,
+                &path_text,
+                &hash,
+                size_i64,
+                &filename,
+            );
         }
 
         batch_count = batch_count.saturating_add(1);
@@ -3887,6 +4381,10 @@ fn register_folder_blocking(
 
     result.processing_elapsed_ms = elapsed_ms(processing_started);
 
+    if result.canceled {
+        thumbnail_tasks.clear();
+    }
+
     emit_register_progress(
         app,
         &RegisterProgress {
@@ -3910,9 +4408,17 @@ fn register_folder_blocking(
         let grouping = rebuild_image_group_containers(&conn, folder_path)?;
         result.created_group_containers = grouping.created;
         result.updated_group_containers = grouping.updated;
-        rebuild_group_container_thumbnail_slots(&conn, folder_path, 16)?;
+        if thumbnail_tasks.is_empty() {
+            rebuild_group_container_thumbnail_slots(&conn, folder_path, 16)?;
+        } else {
+            thumbnail_tasks.push(BackgroundThumbnailTask::RebuildGroups {
+                folder_path: folder_path.to_string(),
+                max_slots: 16,
+            });
+        }
     }
     result.postprocess_elapsed_ms = elapsed_ms(postprocess_started);
+    result.queued_thumbnail_tasks = thumbnail_tasks.len();
     result.total_elapsed_ms = elapsed_ms(registration_started);
 
     if let Err(err) = record_registration_benchmark_run(&conn, folder_path, &result) {
@@ -3922,7 +4428,10 @@ fn register_folder_blocking(
         );
     }
 
-    Ok(result)
+    Ok(RegisterBlockingOutcome {
+        result,
+        thumbnail_tasks,
+    })
 }
 
 #[tauri::command]
@@ -4315,13 +4824,31 @@ fn backfill_archive_container_thumbnails(
 #[tauri::command]
 fn inspect_thumbnail_cache(app: tauri::AppHandle) -> Result<ThumbnailMaintenanceResult, String> {
     let conn = open_db(&app)?;
+    let app_data = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("failed to resolve app data dir: {e}"))?;
     let cache_files = list_thumbnail_cache_files(&app)?;
-    build_thumbnail_maintenance_result(&conn, &cache_files, true, 0, 0, 0)
+    let stale_archive_extract_dirs = list_stale_archive_extract_dirs_in_root(&app_data)?.len();
+    build_thumbnail_maintenance_result(
+        &conn,
+        &cache_files,
+        stale_archive_extract_dirs,
+        true,
+        0,
+        0,
+        0,
+        0,
+    )
 }
 
 #[tauri::command]
 fn cleanup_thumbnail_cache(app: tauri::AppHandle) -> Result<ThumbnailMaintenanceResult, String> {
     let mut conn = open_db(&app)?;
+    let app_data = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("failed to resolve app data dir: {e}"))?;
     let cache_files = list_thumbnail_cache_files(&app)?;
     let missing_file_thumbnail_ids = collect_missing_file_thumbnail_record_ids(&conn)?;
     let missing_container_thumbnail_keys = collect_missing_container_thumbnail_keys(&conn)?;
@@ -4364,14 +4891,18 @@ fn cleanup_thumbnail_cache(app: tauri::AppHandle) -> Result<ThumbnailMaintenance
         removed_orphaned_cache_files += 1;
     }
 
+    let removed_archive_extract_dirs = cleanup_stale_archive_extract_dirs_in_root(&app_data)?;
+    let remaining_stale_archive_extract_dirs = list_stale_archive_extract_dirs_in_root(&app_data)?.len();
     let refreshed_cache_files = list_thumbnail_cache_files(&app)?;
     build_thumbnail_maintenance_result(
         &conn,
         &refreshed_cache_files,
+        remaining_stale_archive_extract_dirs,
         false,
         missing_file_thumbnail_ids.len(),
         missing_container_thumbnail_keys.len(),
         removed_orphaned_cache_files,
+        removed_archive_extract_dirs,
     )
 }
 
@@ -4540,6 +5071,7 @@ fn list_registration_benchmarks(
 async fn register_folder(
     app: tauri::AppHandle,
     register_control: tauri::State<'_, RegisterControl>,
+    thumbnail_jobs: tauri::State<'_, ThumbnailJobQueue>,
     folder_path: String,
 ) -> Result<RegisterResult, String> {
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -4552,6 +5084,7 @@ async fn register_folder(
     }
 
     let app_handle = app.clone();
+    let folder_for_job = folder_path.clone();
     let perf_options = RegistrationPerfOptions::default();
     let join_result = tauri::async_runtime::spawn_blocking(move || {
         register_folder_blocking(&app_handle, &folder_path, cancel_flag, &perf_options)
@@ -4567,7 +5100,14 @@ async fn register_folder(
         *guard = None;
     }
 
-    join_result?
+    let mut outcome = join_result??;
+    if !outcome.result.canceled && !outcome.thumbnail_tasks.is_empty() {
+        let job_id = thumbnail_jobs.enqueue_job(folder_for_job, outcome.thumbnail_tasks)?;
+        outcome.result.background_job_id = job_id;
+        thumbnail_jobs.ensure_worker(app);
+    }
+
+    Ok(outcome.result)
 }
 
 #[tauri::command]
@@ -6358,7 +6898,7 @@ fn execute_registration_benchmark_cli(
 
         for run_index in 1..=options.runs {
             let run_started = Instant::now();
-            let result = register_folder_blocking(
+            let outcome = register_folder_blocking(
                 app,
                 &resolved_folder,
                 Arc::new(AtomicBool::new(false)),
@@ -6378,7 +6918,7 @@ fn execute_registration_benchmark_cli(
                     .as_str()
                     .to_string(),
                 wall_elapsed_ms: elapsed_ms(run_started),
-                result,
+                result: outcome.result,
             });
         }
     }
@@ -6449,6 +6989,7 @@ fn run_registration_benchmark_cli(options: RegistrationBenchmarkCliOptions) -> R
 fn run_tauri_app() {
     tauri::Builder::default()
         .manage(RegisterControl::default())
+        .manage(ThumbnailJobQueue::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
@@ -6507,31 +7048,28 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        archive_traversal_depth_for_connection, build_non_leaf_aggregate_slots,
-        collect_media_and_nested_archives_in_dir, detect_container_type,
-        existing_file_matches_unchanged_hint,
-        file_has_duplicate_peer, is_archive_container_extension,
-        is_image_extension, is_video_extension,
-        get_duplicate_overview_for_connection,
-        list_containers_for_combining_for_connection,
-        list_container_children_for_connection,
-        list_duplicate_groups_for_connection, list_recent_files_for_connection,
-        list_quarantined_duplicates_for_connection,
-        list_recent_containers_for_connection,
-        list_registration_benchmarks_for_connection,
-        normalize_extension_from_path,
-        path_is_quarantine_path, repair_stale_file_references_for_connection,
+        active_archive_extract_dirs, archive_traversal_depth_for_connection,
+        build_non_leaf_aggregate_slots, cleanup_stale_archive_extract_dirs_in_root,
+        collect_media_and_nested_archives_in_dir, configure_db_connection,
+        detect_container_type, enqueue_thumbnail_task,
+        existing_file_matches_unchanged_hint, file_has_duplicate_peer,
+        get_duplicate_overview_for_connection, injected_background_task_error,
+        is_archive_container_extension, is_image_extension, is_video_extension,
+        list_container_children_for_connection, list_containers_for_combining_for_connection,
+        list_duplicate_groups_for_connection, list_quarantined_duplicates_for_connection,
+        list_recent_containers_for_connection, list_recent_files_for_connection,
+        list_registration_benchmarks_for_connection, list_stale_archive_extract_dirs_in_root,
+        normalize_extension_from_path, path_is_quarantine_path,
         purge_all_quarantined_duplicates_for_connection,
-        purge_quarantined_duplicate_for_connection,
-        remove_file_and_orphaned_container,
-        record_registration_benchmark_run,
-        rebuild_image_group_containers, search_containers_for_connection,
-        search_files_for_connection,
-        search_tags_for_connection,
-        scan_archive_extracted_images, split_tags_csv,
-        set_archive_traversal_depth_for_connection, unique_destination_path,
-        thumbnail_data_url_from_path_cached,
+        purge_quarantined_duplicate_for_connection, rebuild_image_group_containers,
+        record_registration_benchmark_run, remove_file_and_orphaned_container,
+        repair_stale_file_references_for_connection, scan_archive_extracted_images,
+        search_containers_for_connection, search_files_for_connection, search_tags_for_connection,
+        set_archive_traversal_depth_for_connection, split_tags_csv,
+        thumbnail_data_url_from_path_cached, unique_destination_path,
         update_file_record_and_container_for_move, upsert_file_container,
+        BackgroundThumbnailTask, TempExtractDir, ThumbnailJobQueue, ThumbnailTaskKind,
+        DB_BUSY_TIMEOUT_MS,
     };
     use rusqlite::{params, params_from_iter, Connection};
     use std::collections::HashMap;
@@ -9885,5 +10423,192 @@ mod tests {
         assert!(path_is_quarantine_path(Path::new("C:/x/.thumbscontainer_quarantine/file.mp4")));
         assert!(path_is_quarantine_path(Path::new("C:/x/duplicate_quarantine/file.mp4")));
         assert!(!path_is_quarantine_path(Path::new("C:/x/media/file.mp4")));
+    }
+
+    #[test]
+    fn configure_db_connection_enables_wal_busy_timeout_and_foreign_keys() {
+        let base = std::env::temp_dir().join(format!(
+            "thumbscontainer_wal_test_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("failed to create temp db dir");
+        let db_path = base.join("test.db");
+
+        {
+            let conn = Connection::open(&db_path).expect("failed to open temp db");
+            configure_db_connection(&conn).expect("configure_db_connection should succeed");
+
+            let journal_mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .expect("failed to query journal_mode");
+            assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+
+            let busy_timeout: i64 = conn
+                .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+                .expect("failed to query busy_timeout");
+            assert_eq!(busy_timeout, i64::try_from(DB_BUSY_TIMEOUT_MS).unwrap());
+
+            let foreign_keys: i64 = conn
+                .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+                .expect("failed to query foreign_keys");
+            assert_eq!(foreign_keys, 1);
+        }
+
+        fs::remove_dir_all(&base).expect("failed to clean up temp db dir");
+    }
+
+    #[test]
+    fn temp_extract_dir_is_removed_and_untracked_on_drop() {
+        let base = std::env::temp_dir().join(format!(
+            "thumbscontainer_temp_extract_test_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        let created_path: PathBuf;
+        {
+            let guard = TempExtractDir::create_under(&base, "arc_hash_123")
+                .expect("temp extract dir should be created");
+            created_path = guard.path().to_path_buf();
+            assert!(created_path.exists());
+            create_file(&created_path.join("nested/page01.jpg"));
+
+            let is_tracked = active_archive_extract_dirs()
+                .lock()
+                .expect("active extract lock")
+                .contains(&created_path);
+            assert!(is_tracked);
+        }
+
+        assert!(!created_path.exists());
+        let is_tracked_after_drop = active_archive_extract_dirs()
+            .lock()
+            .expect("active extract lock")
+            .contains(&created_path);
+        assert!(!is_tracked_after_drop);
+
+        fs::remove_dir_all(&base).expect("failed to clean up temp extract test base dir");
+    }
+
+    #[test]
+    fn stale_archive_extract_cleanup_skips_active_and_removes_leaked_dirs() {
+        let app_root = std::env::temp_dir().join(format!(
+            "thumbscontainer_stale_extract_test_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&app_root);
+
+        let extract_base = app_root.join("archive_extract");
+        let leaked_one = extract_base.join("leaked_hash_1");
+        let leaked_two = app_root.join("archive_extract_virtual").join("leaked_hash_2");
+        create_file(&leaked_one.join("sub/img.png"));
+        create_file(&leaked_two.join("nested/img.jpg"));
+
+        let active_guard = TempExtractDir::create_under(&extract_base, "active_hash_3")
+            .expect("active extract dir should be created");
+        create_file(&active_guard.path().join("live.jpg"));
+
+        let stale_before = list_stale_archive_extract_dirs_in_root(&app_root)
+            .expect("stale listing should succeed");
+        assert_eq!(stale_before.len(), 2);
+        assert!(stale_before.contains(&leaked_one));
+        assert!(stale_before.contains(&leaked_two));
+        assert!(!stale_before.iter().any(|p| p == active_guard.path()));
+
+        let removed = cleanup_stale_archive_extract_dirs_in_root(&app_root)
+            .expect("stale cleanup should succeed");
+        assert_eq!(removed, 2);
+        assert!(!leaked_one.exists());
+        assert!(!leaked_two.exists());
+        assert!(!app_root.join("archive_extract_virtual").exists());
+        assert!(active_guard.path().exists());
+
+        let stale_after = list_stale_archive_extract_dirs_in_root(&app_root)
+            .expect("stale listing after cleanup should succeed");
+        assert!(stale_after.is_empty());
+
+        drop(active_guard);
+        fs::remove_dir_all(&app_root).expect("failed to clean up stale extract test root");
+    }
+
+    #[test]
+    fn thumbnail_job_queue_enqueues_fifo_and_maps_media_kinds() {
+        let queue = ThumbnailJobQueue::default();
+        assert_eq!(
+            queue
+                .enqueue_job("C:/empty".to_string(), Vec::new())
+                .expect("empty enqueue should succeed"),
+            None
+        );
+
+        let mut tasks_one = Vec::new();
+        enqueue_thumbnail_task(&mut tasks_one, 1, 10, "C:/m/a.mp4", "h1", 100, "a.mp4");
+        enqueue_thumbnail_task(&mut tasks_one, 2, 11, "C:/m/b.jpg", "h2", 200, "b.jpg");
+        enqueue_thumbnail_task(&mut tasks_one, 3, 12, "C:/m/c.zip", "h3", 300, "c.zip");
+        enqueue_thumbnail_task(&mut tasks_one, 4, 13, "C:/m/readme.txt", "h4", 400, "readme.txt");
+        assert_eq!(tasks_one.len(), 3);
+
+        match &tasks_one[0] {
+            BackgroundThumbnailTask::Generate(task) => {
+                assert_eq!(task.kind, ThumbnailTaskKind::Video);
+                assert_eq!(task.file_id, 1);
+            }
+            _ => panic!("expected video task"),
+        }
+        match &tasks_one[1] {
+            BackgroundThumbnailTask::Generate(task) => {
+                assert_eq!(task.kind, ThumbnailTaskKind::Image);
+                assert_eq!(task.file_id, 2);
+            }
+            _ => panic!("expected image task"),
+        }
+        match &tasks_one[2] {
+            BackgroundThumbnailTask::Generate(task) => {
+                assert_eq!(task.kind, ThumbnailTaskKind::Archive);
+                assert_eq!(task.file_id, 3);
+            }
+            _ => panic!("expected archive task"),
+        }
+
+        let id1 = queue
+            .enqueue_job("C:/folder1".to_string(), tasks_one)
+            .expect("job 1 enqueue")
+            .expect("job 1 should have id");
+        let id2 = queue
+            .enqueue_job(
+                "C:/folder2".to_string(),
+                vec![BackgroundThumbnailTask::RebuildGroups {
+                    folder_path: "C:/folder2".to_string(),
+                    max_slots: 16,
+                }],
+            )
+            .expect("job 2 enqueue")
+            .expect("job 2 should have id");
+
+        assert_eq!(id1, 1);
+        assert_eq!(id2, 2);
+
+        let first = queue.pop_job().expect("first job should pop");
+        assert_eq!(first.id, 1);
+        assert_eq!(first.folder_path, "C:/folder1");
+        assert_eq!(first.tasks.len(), 3);
+
+        let second = queue.pop_job().expect("second job should pop");
+        assert_eq!(second.id, 2);
+        assert_eq!(second.folder_path, "C:/folder2");
+        assert_eq!(second.tasks.len(), 1);
+
+        assert!(queue.pop_job().is_none());
+    }
+
+    #[test]
+    fn injected_background_task_error_matches_default_marker_case_insensitively() {
+        let matched = injected_background_task_error("C:/media/sample___FAIL_BG__/clip.mp4");
+        assert!(matched.is_some());
+        assert!(injected_background_task_error("C:/media/sample/clip.mp4").is_none());
     }
 }
